@@ -14,13 +14,12 @@ import random
 #		at this file unless they want to add a new backend.
 # - It could be nice to be able to generate into another folder, or just say --copy-into../../my_cool_folder
 
-
 # @CONFIGURE: Should be a valid dear imgui tag or hash.
 # Note that if this is changed, that you will also have to acquire dear_bindings .json files for the same version:
 # https://github.com/dearimgui/dear_bindings/releases
 imgui_version = "v1.92.8-docking"
 
-# Note - tested with Odin version `dev-2025-07`
+# Note - tested with Odin version `dev-2026-07`
 
 # @CONFIGURE: Elements must be keys into below table
 wanted_backends = ["vulkan", "sdl2", "sdl3", "sdlrenderer3", "sdlgpu3", "opengl3", "glfw",
@@ -273,7 +272,7 @@ def main():
 		assertx(has_tool("clang"), "clang not found!")
 		assertx(has_tool("ar"), "ar not found!")
 
-	# Check out bindings generator tools
+	# Check out Dear ImGui itself
 	ensure_checked_out_with_commit("imgui", "https://github.com/ocornut/imgui.git", imgui_version)
 
 	# Check out backend dependencies
@@ -308,20 +307,6 @@ def main():
 	_cimgui_headers = glob_copy("dcimgui", "*.h", "temp")
 	cimgui_sources = glob_copy("dcimgui", "*.cpp", "temp")
 	all_sources += cimgui_sources
-
-	# Write file describing the build configuration.
-	f = open("imgui_enabled.odin", "w+")
-	f.writelines([
-		"package imgui\n",
-		"\n",
-		"// This is a generated helper file which you can use to know about the build configuration.\n",
-		"\n",
-	])
-
-	f.writelines([f"WASM_ENABLED :: {'true' if build_wasm else 'false'}", "\n", "\n"])
-
-	for backend_name in backends:
-		f.writelines([f"BACKEND_{backend_name.upper()}_ENABLED :: {'true' if backend_name in wanted_backends else 'false'}\n"])
 
 	compile(backend_deps_names, all_sources, build_wasm)
 
