@@ -4,6 +4,9 @@ name: Windows library
 
 on:
   workflow_dispatch:
+  # TEMPORARY: lets the YAGER 1.93 branch build before it reaches main.
+  push:
+    branches: [yager-imgui-1.93]
 
 jobs:
   build:
