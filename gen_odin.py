@@ -273,18 +273,59 @@ def try_convert_enum_literal(name: str) -> str | None:
 
 	return name.replace("_", ".", 1)
 
-IM_DRAWLIST_TEX_LINES_WIDTH_MAX = 63
 IM_UNICODE_CODEPOINT_MAX = 0xFFFF
 
 _imgui_bounds_value_overrides = {
 	# The original value had to be removed (search for it to see why). Luckily this is equivalent
 	"ImGuiKey_KeysData_SIZE": "Key.COUNT",
-	# These are all resolvable using the data we have, but doing this for now.
-	# TODO: These can be evaluated with varying levels of effort
-	"32+1": "33",
-	"IM_DRAWLIST_TEX_LINES_WIDTH_MAX+1": str(int(IM_DRAWLIST_TEX_LINES_WIDTH_MAX+1)),
+	# IM_UNICODE_CODEPOINT_MAX depends on IMGUI_USE_WCHAR32, which collect_int_defines() skips.
 	"(IM_UNICODE_CODEPOINT_MAX +1)/8192/8": str(int((IM_UNICODE_CODEPOINT_MAX +1)/8192/8)),
 }
+
+# Integer value of every unconditional (or self-guarded `#ifndef NAME`) define in
+# both headers. Array bounds such as `IM_DRAWLIST_TEX_LINES_WIDTH_MAX+1` are
+# evaluated from these, never from hand-copied values: a stale copy silently
+# shifts every struct field after the array.
+_int_defines: typing.Dict[str, int] = {}
+
+def eval_int_expr(expr: str) -> int | None:
+	def ev(node):
+		if isinstance(node, ast.Constant) and isinstance(node.value, int): return node.value
+		if isinstance(node, ast.Name): return _int_defines.get(node.id)
+		if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+			v = ev(node.operand)
+			return None if v is None else -v
+		if isinstance(node, ast.BinOp):
+			l, r = ev(node.left), ev(node.right)
+			if l is None or r is None: return None
+			if isinstance(node.op, ast.Add):    return l + r
+			if isinstance(node.op, ast.Sub):    return l - r
+			if isinstance(node.op, ast.Mult):   return l * r
+			if isinstance(node.op, ast.Div):    return int(l / r) # C integer division truncates
+			if isinstance(node.op, ast.LShift): return l << r
+		return None
+	try:
+		return ev(ast.parse(expr, mode="eval").body)
+	except Exception:
+		return None
+
+def collect_int_defines(defines):
+	pending = []
+	for define in defines:
+		conditionals = define.get("conditionals", [])
+		self_guard = len(conditionals) == 1 and conditionals[0]["condition"] == "ifndef" and conditionals[0]["expression"] == define["name"]
+		if conditionals and not self_guard: continue
+		if "content" in define: pending.append(define)
+	# Defines may reference later ones, so resolve until nothing changes.
+	progress = True
+	while pending and progress:
+		progress = False
+		for define in pending:
+			value = eval_int_expr(define["content"])
+			if value is not None:
+				_int_defines[define["name"]] = value
+				progress = True
+		pending = [d for d in pending if d["name"] not in _int_defines]
 
 # Get array count for name. If not array, returns None
 def get_array_count(type_desc) -> str | None:
@@ -302,6 +343,10 @@ def get_array_count(type_desc) -> str | None:
 	enum_value = try_convert_enum_literal(bounds_value)
 	if enum_value != None:
 		return enum_value
+
+	int_value = eval_int_expr(bounds_value)
+	if int_value != None:
+		return str(int_value)
 
 	die(f'Couldn\'t parse array bounds "{bounds_value}"')
 
@@ -363,6 +408,9 @@ def make_value_odiney(value: str, type_hint: str = None) -> str:
 		return stripped
 	if value.endswith("f"): return value.removesuffix("f")
 
+	# Odin cannot apply ~ to an untyped constant; C enums are int.
+	if value.startswith("~") and str_to_int(value.removeprefix("~")) != None: return f"~i32({value.removeprefix('~')})"
+
 	if value == "0" and not type_is_int(type_hint): return "{}"
 
 	return value
@@ -375,7 +423,9 @@ def write_import_header(file: typing.IO):
 	write_line(file, """
 import "core:math"
 
-when ODIN_OS == .Darwin || ODIN_OS == .Linux {
+when ODIN_OS == .Linux {
+	foreign import lib { IMGUI_LIB_NAME, "system:stdc++" }
+} else when ODIN_OS == .Darwin {
 	foreign import lib { IMGUI_LIB_NAME, "system:c++" }
 } else when ODIN_OS == .JS {
 	foreign import lib "wasm/dcimgui_nodefaultargfunctions.o"
@@ -393,7 +443,9 @@ def write_import_header_internal(file: typing.IO):
 	write_line(file, """
 import "core:c"
 
-when ODIN_OS == .Darwin || ODIN_OS == .Linux {
+when ODIN_OS == .Linux {
+	foreign import lib { IMGUI_LIB_NAME, "system:stdc++" }
+} else when ODIN_OS == .Darwin {
 	foreign import lib { IMGUI_LIB_NAME, "system:c++" }
 } else when ODIN_OS == .JS {
 	foreign import lib "wasm/dcimgui_nodefaultargfunctions_internal.o"
@@ -564,17 +616,20 @@ def passes_conditionals(thing_with_conditionals) -> bool:
 	Returns true if the condition passed, or if no conditional was on object."""
 	if not "conditionals" in thing_with_conditionals: return True
 
+	# Nested #if blocks list one conditional each; all of them must pass.
 	for conditional in thing_with_conditionals["conditionals"]:
 		condition_kind = conditional["condition"]
 		condition_expression = conditional["expression"]
 
-		if   condition_kind == "ifdef":  return     condition_ifdef(condition_expression)
-		elif condition_kind == "ifndef": return not condition_ifdef(condition_expression)
-		elif condition_kind == "if":     return     condition_if(condition_expression)
-		elif condition_kind == "ifnot":  return not condition_if(condition_expression)
+		if   condition_kind == "ifdef":  passed =     condition_ifdef(condition_expression)
+		elif condition_kind == "ifndef": passed = not condition_ifdef(condition_expression)
+		elif condition_kind == "if":     passed =     condition_if(condition_expression)
+		elif condition_kind == "ifnot":  passed = not condition_if(condition_expression)
 		else:
 			die("Unexpected condition kind: " + condition_kind)
 			return False
+		if not passed: return False
+	return True
 
 _imgui_define_prefixes = ["IMGUI_", "IM_"]
 
@@ -844,6 +899,7 @@ _imgui_struct_skip_if_not_imgui_internal = [
 	"ImGuiContext",
 	"ImFontLoader",
 	"ImFontAtlasBuilder",
+	"ImGuiTextFilterItem",
 ]
 
 _imgui_structs_skip = [
@@ -1081,6 +1137,8 @@ def main():
 	# Read main imgui file
 	debug_set_parsing_file("imgui.h")
 	imgui_info = json.load(open(args.imgui))
+	imgui_internal_info = json.load(open(args.imgui_internal))
+	collect_int_defines(imgui_info["defines"] + imgui_internal_info["defines"])
 	imgui_file = open("imgui.odin", "w+")
 	write_global_header(imgui_file)
 	write_import_header(imgui_file)
@@ -1094,7 +1152,6 @@ def main():
 	# Read imgui_internal file
 	g_processing_imgui_internal = True
 	debug_set_parsing_file("imgui_internal.h")
-	imgui_internal_info = json.load(open(args.imgui_internal))
 	imgui_internal_file = open("imgui_internal.odin", "w+")
 	write_global_header(imgui_internal_file)
 	write_import_header_internal(imgui_internal_file)
