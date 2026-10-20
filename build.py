@@ -17,13 +17,13 @@ import random
 # @CONFIGURE: Should be a valid dear imgui tag or hash.
 # Note that if this is changed, that you will also have to acquire dear_bindings .json files for the same version:
 # https://github.com/dearimgui/dear_bindings/releases
-imgui_version = "v1.92.8-docking"
+imgui_version = "v1.93.0-docking"
 
-# Note - tested with Odin version `dev-2026-07`
+# Note - tested with Odin version `dev-2026-10`
 
 # @CONFIGURE: Elements must be keys into below table
-wanted_backends = ["vulkan", "sdl2", "sdl3", "sdlrenderer3", "sdlgpu3", "opengl3", "glfw",
-				   "dx11", "dx12", "osx", "metal", "null", "wgpu", "webgl"]
+# YAGER: the editor renders through opengl3; null drives headless tests.
+wanted_backends = ["opengl3", "null"]
 # Supported means that an impl bindings file exists, and that it has been tested.
 # Some backends (like dx12, win32) have bindings but not been tested.
 backends = {

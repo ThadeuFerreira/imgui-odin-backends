@@ -9,7 +9,7 @@ else when ODIN_OS == .Darwin  {
 }
 
 // imgui_impl_null.h
-// Last checked `v1.92.8-docking` (b885382)
+// Last checked `v1.93.0-docking` (b916186)
 
 // This is designed if you need to use a blind Dear Imgui context with no input and no output.
 @(link_prefix="ImGui_ImplNull_")

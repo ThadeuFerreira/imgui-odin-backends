@@ -9,7 +9,7 @@ else when ODIN_OS == .Darwin  {
 }
 
 // imgui_impl_opengl3.h
-// Last checked `v1.92.8-docking` (2a08c87)
+// Last checked `v1.93.0-docking` (b916186)
 @(link_prefix="ImGui_ImplOpenGL3_")
 foreign lib {
 	// Backend API
@@ -24,4 +24,7 @@ foreign lib {
 
 	// (Advanced) Use e.g. if you need to precisely control the timing of texture updates (e.g. for staged rendering), by setting ImDrawData::Textures = nullptr to handle this manually.
 	UpdateTexture :: proc(tex: ^imgui.TextureData) ---
+
+	// (Advanced) Specify clip origin, same value as glClipControl() or 0 for auto-detection.
+	SetClipOrigin :: proc(gl_clip_origin: u32) ---
 }

@@ -2,7 +2,9 @@ package imgui
 
 import "core:c"
 
-when ODIN_OS == .Darwin || ODIN_OS == .Linux {
+when ODIN_OS == .Linux {
+	foreign import lib { IMGUI_LIB_NAME, "system:stdc++" }
+} else when ODIN_OS == .Darwin {
 	foreign import lib { IMGUI_LIB_NAME, "system:c++" }
 } else when ODIN_OS == .JS {
 	foreign import lib "wasm/dcimgui_nodefaultargfunctions_internal.o"
@@ -14,7 +16,8 @@ when ODIN_OS == .Darwin || ODIN_OS == .Linux {
 // DEFINES
 ////////////////////////////////////////////////////////////
 
-DRAWLIST_ARCFAST_TABLE_SIZE :: 48 // Number of samples in lookup table.
+DRAWLIST_ARCFAST_TABLE_SIZE  :: 48 // Number of samples in adaptive arc drawing lookup table.
+DRAWLIST_TEX_LINES_WIDTH_MAX :: 32 // The maximum line width to bake anti-aliased textures for.
 
 ////////////////////////////////////////////////////////////
 // ENUMS
@@ -62,11 +65,6 @@ InputTextFlagsPrivate :: enum i32 {
 	ImGuiInputTextFlags_Multiline = 67108864,             // For internal use by InputTextMultiline()
 	ImGuiInputTextFlags_TempInput = 134217728,            // For internal use by TempInputText(), will skip calling ItemAdd(). Require bounding-box to strictly match.
 	ImGuiInputTextFlags_LocalizeDecimalPoint = 268435456, // For internal use by InputScalar() and TempInputScalar()
-}
-
-// Extend ImGuiComboFlags_
-ComboFlagsPrivate :: enum i32 {
-	ImGuiComboFlags_CustomPreview = 1048576, // enable BeginComboPreview()
 }
 
 // Extend ImGuiSliderFlags_
@@ -229,6 +227,7 @@ ActivateFlag :: enum i32 {
 
 
 // Early work-in-progress API for ScrollToItem()
+// FIXME: Missing flags to request making both edges visible when possible.
 ScrollFlags :: bit_set[ScrollFlag; i32]
 ScrollFlag :: enum i32 {
 	KeepVisibleEdgeX   = 0, // If item is not visible: scroll as little as possible on X axis to bring item back into view [default for X axis]
@@ -247,7 +246,6 @@ NavRenderCursorFlags :: bit_set[NavRenderCursorFlag; i32]
 NavRenderCursorFlag :: enum i32 {
 	Compact    = 1, // Compact highlight, no padding/distance from focused item
 	AlwaysDraw = 2, // Draw rectangular highlight if (g.NavId == id) even when g.NavCursorVisible == false, aka even when using the mouse.
-	NoRounding = 3,
 }
 
 
@@ -333,7 +331,10 @@ LocKey :: enum i32 { // Forward declared enum type ImGuiLocKey
 	TableSizeOne,
 	TableSizeAllFit,
 	TableSizeAllDefault,
+	TableReset,
+	//ImGuiLocKey_TableResetAll,
 	TableResetOrder,
+	TableResetVisibility,
 	WindowingMainMenuBar,
 	WindowingPopup,
 	WindowingUntitled,
@@ -360,12 +361,13 @@ DebugLogFlag :: enum i32 {
 	EventInputRouting  = 9,
 	EventDocking       = 10,
 	EventViewport      = 11,
+	EventTable         = 12,
 	OutputToTTY        = 20, // Also send output to TTY
 	OutputToDebugger   = 21, // Also send output to Debugger Console [Windows only]
 	OutputToTestEngine = 22, // Also send output to Dear ImGui Test Engine
 }
 
-DebugLogFlags_EventMask_ :: DebugLogFlags{.EventError,.EventActiveId,.EventFocus,.EventPopup,.EventNav,.EventClipper,.EventSelection,.EventIO,.EventFont,.EventInputRouting,.EventDocking,.EventViewport}
+DebugLogFlags_EventMask_ :: DebugLogFlags{.EventError,.EventActiveId,.EventFocus,.EventPopup,.EventNav,.EventClipper,.EventSelection,.EventTable,.EventIO,.EventFont,.EventInputRouting,.EventDocking,.EventViewport}
 
 ContextHookType :: enum i32 {
 	NewFramePre,
@@ -443,12 +445,6 @@ BitVector :: struct {
 	Storage: Vector_U32,
 }
 
-// Instantiation of ImSpan<ImGuiTableColumn>
-Span_ImGuiTableColumn :: struct {
-	Data:    ^TableColumn,
-	DataEnd: ^TableColumn,
-}
-
 // Instantiation of ImSpan<ImGuiTableColumnIdx>
 Span_ImGuiTableColumnIdx :: struct {
 	Data:    ^TableColumnIdx,
@@ -461,6 +457,12 @@ Span_ImGuiTableCellData :: struct {
 	DataEnd: ^TableCellData,
 }
 
+// Instantiation of ImSpan<ImGuiTableColumn>
+Span_ImGuiTableColumn :: struct {
+	Data:    ^TableColumn,
+	DataEnd: ^TableColumn,
+}
+
 // Instantiation of ImStableVector<ImFontBaked, 32>
 StableVector_ImFontBaked_32 :: struct {
 	Size:     i32,
@@ -468,25 +470,42 @@ StableVector_ImFontBaked_32 :: struct {
 	Blocks:   Vector_FontBakedPtr,
 }
 
+// [Internal] Types
+TextFilterItem :: struct {
+	Begin:             cstring, // Pointer within parent's buffer
+	Len:               i32,     // Length of text (non-zero terminated)
+	CountInclude:      i16,     // Number of consecutive items forming an end chain. >0 when beginning of an AND chain, =0 otherwise.
+	MatchIncludesMask: u16,     // Storage for multi-sources versions of PassFilter(). Unused by core library.
+}
+
+// Helper: ImGuiPackedDate (sizeof() == 2)
+// Store a date in a way that is efficient to read/write in text form. If we stored e.g. number of days since Epoch we'd need costlier back and forth.
+// This is specifically designed to be able to prune old .ini data.
+PackedDate :: struct {
+	Year:  u16, // Year since 2000      // We can change to another offset e.g. 1970 but this is easier to watch in debugger.
+	Month: u16, // Month (1-12)
+	Day:   u16, // Day (1-31)
+}
+
 // Data shared between all ImDrawList instances
 // Conceptually this could have been called e.g. ImDrawListSharedContext
 // Typically one ImGui context would create and maintain one of this.
 // You may want to create your own instance of you try to ImDrawList completely without ImGui. In that case, watch out for future changes to this structure.
 DrawListSharedData :: struct {
-	TexUvWhitePixel:       Vec2,               // UV of white pixel in the atlas (== FontAtlas->TexUvWhitePixel)
-	TexUvLines:            ^Vec4,              // UV of anti-aliased lines in the atlas (== FontAtlas->TexUvLines)
-	FontAtlas:             ^FontAtlas,         // Current font atlas
-	Font_:                 ^Font,              // Current font (used for simplified AddText overload)
-	FontSize:              f32,                // Current font size (used for for simplified AddText overload)
-	FontScale:             f32,                // Current font scale (== FontSize / Font->FontSize)
-	CurveTessellationTol:  f32,                // Tessellation tolerance when using PathBezierCurveTo()
-	CircleSegmentMaxError: f32,                // Number of circle segments to use per pixel of radius for AddCircle() etc
-	InitialFringeScale:    f32,                // Initial scale to apply to AA fringe
-	InitialFlags:          DrawListFlags,      // Initial flags at the beginning of the frame (it is possible to alter flags on a per-drawlist basis afterwards)
-	ClipRectFullscreen:    Vec4,               // Value for PushClipRectFullscreen()
-	TempBuffer:            Vector_Vec2,        // Temporary write buffer
-	DrawLists:             Vector_DrawListPtr, // All draw lists associated to this ImDrawListSharedData
-	Context:               ^Context,           // [OPTIONAL] Link to Dear ImGui context. 99% of ImDrawList/ImFontAtlas can function without an ImGui context, but this facilitate handling one legacy edge case.
+	TexUvWhitePixel:            Vec2,               // UV of white pixel in the atlas (== FontAtlas->TexUvWhitePixel)
+	TexUvLines:                 ^Vec4,              // UV of anti-aliased lines in the atlas (== FontAtlas->Builder->TexUvLines)
+	TexUvCorners:               ^Vec4,              // UV of rounded corner (== FontAtlas->Builder->TexUvCorners)
+	FontAtlas:                  ^FontAtlas,         // Current font atlas
+	Font_:                      ^Font,              // Current font (used for simplified AddText overload)
+	FontSize:                   f32,                // Current font size (used for simplified AddText overload)
+	FontScale:                  f32,                // Current font scale (== FontSize / Font->FontSize)
+	CurveTessellationMaxError:  f32,                // Tessellation tolerance when using PathBezierCurveTo()
+	CircleTessellationMaxError: f32,                // Number of circle segments to use per pixel of radius for AddCircle() etc
+	InitialDrawFlags:           DrawFlags,          // Initial flags at the beginning of the frame (it is possible to alter flags on a per-drawlist basis afterwards)
+	ClipRectFullscreen:         Vec4,               // Value for PushClipRectFullscreen()
+	TempBuffer:                 Vector_Vec2,        // Temporary write buffer
+	DrawLists:                  Vector_DrawListPtr, // All draw lists associated to this ImDrawListSharedData
+	Context:                    ^Context,           // [OPTIONAL] Link to Dear ImGui context. 99% of ImDrawList/ImFontAtlas can function without an ImGui context, but this facilitate handling one legacy edge case.
 	// Lookup tables
 	ArcFastVtx:          [DRAWLIST_ARCFAST_TABLE_SIZE]Vec2, // Sample points on the quarter of the circle.
 	ArcFastRadiusCutoff: f32,                               // Cutoff radius after which arc drawing will fallback to slower PathArcTo()
@@ -809,25 +828,28 @@ ComboPreviewData :: struct {
 	BackupCursorMaxPos:           Vec2,
 	BackupCursorPosPrevLine:      Vec2,
 	BackupPrevLineTextBaseOffset: f32,
+	BackupWorkRectMaxX:           f32,
+	BackupContentRectMaxX:        f32,
 	BackupLayout:                 LayoutType,
+	WithinPreview:                i32,
 }
 
 // Stacked storage data for BeginGroup()/EndGroup()
 GroupData :: struct {
-	WindowID:                             ID,
-	BackupCursorPos:                      Vec2,
-	BackupCursorMaxPos:                   Vec2,
-	BackupCursorPosPrevLine:              Vec2,
-	BackupIndent:                         Vec1,
-	BackupGroupOffset:                    Vec1,
-	BackupCurrLineSize:                   Vec2,
-	BackupCurrLineTextBaseOffset:         f32,
-	BackupActiveIdIsAlive:                ID,
-	BackupActiveIdHasBeenEditedThisFrame: bool,
-	BackupDeactivatedIdIsAlive:           bool,
-	BackupHoveredIdIsAlive:               bool,
-	BackupIsSameLine:                     bool,
-	EmitItem:                             bool,
+	WindowID:                          ID,
+	BackupCursorPos:                   Vec2,
+	BackupCursorMaxPos:                Vec2,
+	BackupCursorPosPrevLine:           Vec2,
+	BackupIndent:                      Vec1,
+	BackupGroupOffset:                 Vec1,
+	BackupCurrLineSize:                Vec2,
+	BackupCurrLineTextBaseOffset:      f32,
+	BackupActiveIdIsAlive:             ID,
+	BackupAnyIdHasBeenEditedThisFrame: bool,
+	BackupDeactivatedIdIsAlive:        bool,
+	BackupHoveredIdIsAlive:            bool,
+	BackupIsSameLine:                  bool,
+	EmitItem:                          bool,
 }
 
 // Simple column measurement, currently used for MenuItem() only.. This is very short-sighted/throw-away code and NOT a generic helper.
@@ -845,8 +867,9 @@ MenuColumns :: struct {
 // Internal temporary state for deactivating InputText() instances.
 // Store as part of ImGuiDeactivatedItemData?
 InputTextDeactivatedState :: struct {
-	ID_:   ID,          // widget id owning the text state (which just got deactivated)
-	TextA: Vector_char, // text buffer
+	ID_:         ID,          // widget id owning the text state (which just got deactivated)
+	ElapseFrame: i32,
+	TextA:       Vector_char, // text buffer
 }
 
 Stb_STB_TexteditState :: struct {
@@ -855,27 +878,29 @@ Stb_STB_TexteditState :: struct {
 // Internal state of the currently focused/edited text input box
 // For a given item ID, access with ImGui::GetInputTextState()
 InputTextState :: struct {
-	Ctx:                  ^Context,       // parent UI context (needs to be set explicitly by parent).
-	Stb:                  rawptr,         // State for stb_textedit.h
-	Flags:                InputTextFlags, // copy of InputText() flags. may be used to check if e.g. ImGuiInputTextFlags_Password is set.
-	ID_:                  ID,             // widget id owning the text state
-	TextLen:              i32,            // UTF-8 length of the string in TextA (in bytes)
-	TextSrc:              cstring,        // == TextA.Data unless read-only, in which case == buf passed to InputText(). For _ReadOnly fields, pointer will be null outside the InputText() call.
-	TextA:                Vector_char,    // main UTF8 buffer. TextA.Size is a buffer size! Should always be >= buf_size passed by user (and of course >= CurLenA + 1).
-	TextToRevertTo:       Vector_char,    // value to revert to when pressing Escape = backup of end-user buffer at the time of focus (in UTF-8, unaltered)
-	CallbackTextBackup:   Vector_char,    // temporary storage for callback to support automatic reconcile of undo-stack
-	BufCapacity:          i32,            // end-user buffer capacity (include zero terminator)
-	Scroll:               Vec2,           // horizontal offset (managed manually) + vertical scrolling (pulled from child window's own Scroll.y)
-	LineCount:            i32,            // last line count (solely for debugging)
-	WrapWidth:            f32,            // word-wrapping width
-	CursorAnim:           f32,            // timer for cursor blink, reset on every user action so the cursor reappears immediately
-	CursorFollow:         bool,           // set when we want scrolling to follow the current cursor position (not always!)
-	CursorCenterY:        bool,           // set when we want scrolling to be centered over the cursor position (while resizing a word-wrapping field)
-	SelectedAllMouseLock: bool,           // after a double-click to select all, we ignore further mouse drags to update selection
-	EditedBefore:         bool,           // edited since activated
-	EditedThisFrame:      bool,           // edited this frame
-	WantReloadUserBuf:    bool,           // force a reload of user buf so it may be modified externally. may be automatic in future version.
-	LastMoveDirectionLR:  i8,             // ImGuiDir_Left or ImGuiDir_Right. track last movement direction so when cursor cross over a word-wrapping boundaries we can display it on either line depending on last move.s
+	Ctx:   ^Context,       // parent UI context (needs to be set explicitly by parent).
+	Stb:   rawptr,         // State for stb_textedit.h
+	Flags: InputTextFlags, // copy of InputText() flags. may be used to check if e.g. ImGuiInputTextFlags_Password is set.
+	ID_:   ID,             // widget id owning the text state
+	//int                   LastFrameActive;        // Last used frame-count (unused)
+	TextLen:              i32,         // UTF-8 length of the string in TextA (in bytes)
+	TextSrc:              cstring,     // == TextA.Data unless read-only, in which case == buf passed to InputText(). For _ReadOnly fields, pointer will be null outside the InputText() call.
+	TextA:                Vector_char, // main UTF8 buffer. TextA.Size is a buffer size! Should always be >= buf_size passed by user (and of course >= CurLenA + 1).
+	TextToRevertTo:       Vector_char, // value to revert to when pressing Escape = backup of end-user buffer at the time of focus (in UTF-8, unaltered)
+	CallbackTextBackup:   Vector_char, // temporary storage for callback to support automatic reconcile of undo-stack
+	BufCapacity:          i32,         // end-user buffer capacity (include zero terminator)
+	Scroll:               Vec2,        // horizontal offset (managed manually) + vertical scrolling (pulled from child window's own Scroll.y)
+	LineCount:            i32,         // last line count (solely for debugging)
+	WrapWidth:            f32,         // word-wrapping width
+	CursorAnim:           f32,         // timer for cursor blink, reset on every user action so the cursor reappears immediately
+	CursorFollow:         bool,        // set when we want scrolling to follow the current cursor position (not always!)
+	CursorCenterY:        bool,        // set when we want scrolling to be centered over the cursor position (while resizing a word-wrapping field)
+	SelectedAllMouseLock: bool,        // after a double-click to select all, we ignore further mouse drags to update selection
+	EditedBefore:         bool,        // edited since activated
+	EditedThisFrame:      bool,        // edited this frame
+	ValidatedThisFrame:   bool,
+	WantReloadUserBuf:    bool,        // force a reload of user buf so it may be modified externally. may be automatic in future version.
+	LastMoveDirectionLR:  i8,          // ImGuiDir_Left or ImGuiDir_Right. track last movement direction so when cursor cross over a word-wrapping boundaries we can display it on either line depending on last move.s
 	ReloadSelectionStart: i32,
 	ReloadSelectionEnd:   i32,
 }
@@ -893,8 +918,10 @@ NextWindowData :: struct {
 	SizeVal:              Vec2,
 	ContentSizeVal:       Vec2,
 	ScrollVal:            Vec2,
-	WindowFlags:          WindowFlags,        // Only honored by BeginTable()
-	ChildFlags:           ChildFlags,
+	WindowFlagsSet:       WindowFlags,        // Flags to set. Use SetNextWindowFlags()!
+	WindowFlagsClear:     WindowFlags,
+	ChildFlagsSet:        ChildFlags,         // Flags to set. Use SetNextWindowChildFlags().
+	ChildFlagsClear:      ChildFlags,
 	PosUndock:            bool,
 	CollapsedVal:         bool,
 	SizeConstraintRect:   Rect,
@@ -909,8 +936,8 @@ NextWindowData :: struct {
 }
 
 NextItemData :: struct {
-	HasFlags:  NextItemDataFlags, // Called HasFlags instead of Flags to avoid mistaking this
-	ItemFlags: ItemFlags,         // Currently only tested/used for ImGuiItemFlags_AllowOverlap and ImGuiItemFlags_HasSelectionUserData.
+	HasFlags:     NextItemDataFlags, // Called HasFlags instead of Flags to avoid mistaking this
+	ItemFlagsSet: ItemFlags,         // Currently only tested/used for ImGuiItemFlags_AllowOverlap and ImGuiItemFlags_HasSelectionUserData.
 	// Members below are NOT cleared by ItemAdd() meaning they are still valid during e.g. NavProcessItem(). Always rely on HasFlags.
 	FocusScopeId:      ID,                // Set by SetNextItemSelectionUserData()
 	SelectionUserData: SelectionUserData, // Set by SetNextItemSelectionUserData() (note that NULL/0 is a valid value, we use -1 == ImGuiSelectionUserData_Invalid to mark invalid values)
@@ -966,13 +993,14 @@ ErrorRecoveryState :: struct {
 	SizeOfDisabledStack:   i16,
 }
 
-// Data saved for each window pushed into the stack
+// Storage for each window pushed into the stack.
 WindowStackData :: struct {
 	Window_:                             ^Window,
 	ParentLastItemDataBackup:            LastItemData,
 	StackSizesInBegin:                   ErrorRecoveryState, // Store size of various stacks for asserting
 	DisabledOverrideReenable:            bool,               // Non-child window override disabled flag
 	DisabledOverrideReenableAlphaBackup: f32,
+	ParentLastComboPreviewRect:          Rect,
 }
 
 ShrinkWidthItem :: struct {
@@ -1209,15 +1237,16 @@ MultiSelectTempData :: struct {
 	BackupCursorMaxPos: Vec2,
 	//ImGuiSelectionUserData CurrSubmittedItem; // Copy of last submitted item data, used to merge output ranges.
 	//ImGuiSelectionUserData PrevSubmittedItem; // Copy of previous submitted item data, used to merge output ranges.
-	BoxSelectId:        ID,
-	KeyMods:            KeyChord,
-	LoopRequestSetAll:  i8,       // -1: no operation, 0: clear all, 1: select all.
-	IsEndIO:            bool,     // Set when switching IO from BeginMultiSelect() to EndMultiSelect() state.
-	IsFocused:          bool,     // Set if currently focusing the selection scope (any item of the selection). May be used if you have custom shortcut associated to selection.
-	IsKeyboardSetRange: bool,     // Set by BeginMultiSelect() when using Shift+Navigation. Because scrolling may be affected we can't afford a frame of lag with Shift+Navigation.
-	NavIdPassedBy:      bool,
-	RangeSrcPassedBy:   bool,     // Set by the item that matches RangeSrcItem.
-	RangeDstPassedBy:   bool,     // Set by the item that matches NavJustMovedToId when IsSetRange is set.
+	BoxSelectId:                  ID,
+	KeyMods:                      KeyChord,
+	LoopRequestSetAll:            i8,       // -1: no operation, 0: clear all, 1: select all.
+	IsEndIO:                      bool,     // Set when switching IO from BeginMultiSelect() to EndMultiSelect() state.
+	IsFocused:                    bool,     // Set if currently focusing the selection scope (any item of the selection). May be used if you have custom shortcut associated to selection.
+	IsKeyboardSetRange:           bool,     // Set by BeginMultiSelect() when using Shift+Navigation. Because scrolling may be affected we can't afford a frame of lag with Shift+Navigation.
+	NavIdPassedBy:                bool,
+	RangeSrcPassedBy:             bool,     // Set by the item that matches RangeSrcItem.
+	RangeDstPassedBy:             bool,     // Set by the item that matches NavJustMovedToId when IsSetRange is set.
+	IsSoleOrUnknownSelectionSize: bool,
 }
 
 // Persistent storage for multi-select (as long as selection is alive)
@@ -1262,9 +1291,9 @@ DockNode :: struct {
 	SelectedTabId:          ID,               // [Leaf node only] Which of our tab/window is selected.
 	WantCloseTabId:         ID,               // [Leaf node only] Set when closing a specific tab/window.
 	RefViewportId:          ID,               // Reference viewport ID from visible window when HostWindow == NULL.
-	AuthorityForPos:        DataAuthority,
-	AuthorityForSize:       DataAuthority,
-	AuthorityForViewport:   DataAuthority,
+	AuthorityForPos:        u8,               // ImGuiDataAuthority
+	AuthorityForSize:       u8,
+	AuthorityForViewport:   u8,
 	IsVisible:              bool,             // Set to false when the node is hidden (usually disabled as it has no active window)
 	IsFocused:              bool,
 	IsBgDrawnThisFrame:     bool,
@@ -1310,33 +1339,34 @@ ViewportP :: struct {
 	// When our create your own backend for a custom engine, it is possible that both Renderer and Platform will be handled
 	// by the same system and you may not need to use all the UserData/Handle fields.
 	// The library never uses those fields, they are merely storage to facilitate backend implementation.
-	RendererUserData:            rawptr,          // void* to hold custom data structure for the renderer (e.g. swap chain, framebuffers etc.). generally set by your Renderer_CreateWindow function.
-	PlatformUserData:            rawptr,          // void* to hold custom data structure for the OS / platform (e.g. windowing info, render context). generally set by your Platform_CreateWindow function.
-	PlatformIconData:            rawptr,          // void* to hold custom data structure for the OS / platform to specify an icon. Currently unused for exposed to allow experiments.
-	PlatformHandle:              rawptr,          // void* to hold higher-level, platform window handle (e.g. HWND for Win32 backend, Uint32 WindowID for SDL, GLFWWindow* for GLFW), for FindViewportByPlatformHandle().
-	PlatformHandleRaw:           rawptr,          // void* to hold lower-level, platform-native window handle (always HWND on Win32 platform, unused for other platforms).
-	PlatformWindowCreated:       bool,            // Platform window has been created (Platform_CreateWindow() has been called). This is false during the first frame where a viewport is being created.
-	PlatformRequestMove:         bool,            // Platform window requested move (e.g. window was moved by the OS / host window manager, authoritative position will be OS window position)
-	PlatformRequestResize:       bool,            // Platform window requested resize (e.g. window was resized by the OS / host window manager, authoritative size will be OS window size)
-	PlatformRequestClose:        bool,            // Platform window requested closure (e.g. window was moved by the OS / host window manager, e.g. pressing ALT-F4)
-	Window_:                     ^Window,         // Set when the viewport is owned by a window (and ImGuiViewportFlags_CanHostOtherWindows is NOT set)
-	Idx:                         i32,
-	LastFrameActive:             i32,             // Last frame number this viewport was activated by a window
-	LastFocusedStampCount:       i32,             // Last stamp number from when a window hosted by this viewport was focused (by comparing this value between two viewport we have an implicit viewport z-order we use as fallback)
-	LastNameHash:                ID,
-	LastPos:                     Vec2,
-	LastSize:                    Vec2,
-	Alpha:                       f32,             // Window opacity (when dragging dockable windows/viewports we make them transparent)
-	LastAlpha:                   f32,
-	LastFocusedHadNavWindow:     bool,            // Instead of maintaining a LastFocusedWindow (which may harder to correctly maintain), we merely store weither NavWindow != NULL last time the viewport was focused.
-	PlatformMonitor:             i16,
-	BgFgDrawListsLastTimeActive: [2]f32,          // Last frame number the background (0) and foreground (1) draw lists were used
-	BgFgDrawLists:               [2]^DrawList,    // Convenience background (0) and foreground (1) draw lists. We use them to draw software mouser cursor when io.MouseDrawCursor is set and to draw most debug overlays.
-	DrawDataP:                   DrawData,
-	DrawDataBuilder:             DrawDataBuilder, // Temporary data while building final ImDrawData
-	LastPlatformPos:             Vec2,
-	LastPlatformSize:            Vec2,
-	LastRendererSize:            Vec2,
+	RendererUserData:             rawptr,          // void* to hold custom data structure for the renderer (e.g. swap chain, framebuffers etc.). generally set by your Renderer_CreateWindow function.
+	PlatformUserData:             rawptr,          // void* to hold custom data structure for the OS / platform (e.g. windowing info, render context). generally set by your Platform_CreateWindow function.
+	PlatformIconData:             rawptr,          // void* to hold custom data structure for the OS / platform to specify an icon. Currently unused for exposed to allow experiments.
+	PlatformHandle:               rawptr,          // void* to hold higher-level, platform window handle (e.g. HWND for Win32 backend, Uint32 WindowID for SDL, GLFWWindow* for GLFW), for FindViewportByPlatformHandle().
+	PlatformHandleRaw:            rawptr,          // void* to hold lower-level, platform-native window handle (always HWND on Win32 platform, unused for other platforms).
+	PlatformWindowCreated:        bool,            // Platform window has been created (Platform_CreateWindow() has been called). This is false during the first frame where a viewport is being created.
+	PlatformRequestMove:          bool,            // Platform window requested move (e.g. window was moved by the OS / host window manager, authoritative position will be OS window position)
+	PlatformRequestResize:        bool,            // Platform window requested resize (e.g. window was resized by the OS / host window manager, authoritative size will be OS window size)
+	PlatformRequestClose:         bool,            // Platform window requested closure (e.g. window was moved by the OS / host window manager, e.g. pressing ALT-F4)
+	Window_:                      ^Window,         // Set when the viewport is owned by a window (and ImGuiViewportFlags_CanHostOtherWindows is NOT set)
+	Idx:                          i32,
+	LastFrameActive:              i32,             // Last frame number this viewport was activated by a window
+	LastFocusedStampCount:        i32,             // Last stamp number from when a window hosted by this viewport was focused (by comparing this value between two viewport we have an implicit viewport z-order we use as fallback)
+	LastNameHash:                 ID,
+	LastPos:                      Vec2,
+	LastSize:                     Vec2,
+	Alpha:                        f32,             // Window opacity (when dragging dockable windows/viewports we make them transparent)
+	LastAlpha:                    f32,
+	LastFocusedHadNavWindow:      bool,            // Instead of maintaining a LastFocusedWindow (which may harder to correctly maintain), we merely store weither NavWindow != NULL last time the viewport was focused.
+	PlatformMonitor:              i16,
+	BgFgDrawLists:                [2]^DrawList,    // Convenience background (0) and foreground (1) draw lists. We use them to draw software mouser cursor when io.MouseDrawCursor is set and to draw most debug overlays.
+	BgFgDrawListsLastFrameActive: [2]i32,          // Last frame the background (0) and foreground (1) draw lists were used.
+	BgFgDrawListsLastTimeActive:  [2]f32,          // Timestamps for Gc.
+	DrawDataP:                    DrawData,
+	DrawDataBuilder:              DrawDataBuilder, // Temporary data while building final ImDrawData
+	LastPlatformPos:              Vec2,
+	LastPlatformSize:             Vec2,
+	LastRendererSize:             Vec2,
 	// Per-viewport work area
 	// - Insets are >= 0.0f values, distance from viewport corners to work area.
 	// - BeginMainMenuBar() and DockspaceOverViewport() tend to use work area to avoid stepping over existing contents.
@@ -1351,18 +1381,29 @@ ViewportP :: struct {
 // Because we never destroy or rename ImGuiWindowSettings, we can store the names in a separate buffer easily.
 // (this is designed to be stored in a ImChunkStream buffer, with the variable-length Name following our structure)
 WindowSettings :: struct {
-	ID_:         ID,
-	Pos:         Vec2ih, // NB: Settings position are stored RELATIVE to the viewport! Whereas runtime ones are absolute positions.
-	Size:        Vec2ih,
-	ViewportPos: Vec2ih,
-	ViewportId:  ID,
-	DockId:      ID,     // ID of last known DockNode (even if the DockNode is invisible because it has only 1 active window), or 0 if none.
-	ClassId:     ID,     // ID of window class if specified
-	DockOrder:   i16,    // Order of the last time the window was visible within its DockNode. This is used to reorder windows that are reappearing on the same frame. Same value between windows that were active and windows that were none are possible.
-	Collapsed:   bool,
-	IsChild:     bool,
-	WantApply:   bool,   // Set when loaded from .ini data (to enable merging/loading .ini data into an already running context)
-	WantDelete:  bool,   // Set to invalidate/delete the settings entry
+	ID_:          ID,
+	Pos:          Vec2ih,     // NB: Settings position are stored RELATIVE to the viewport! Whereas runtime ones are absolute positions.
+	Size:         Vec2ih,
+	ViewportPos:  Vec2ih,
+	ViewportId:   ID,
+	DockId:       ID,         // ID of last known DockNode (even if the DockNode is invisible because it has only 1 active window), or 0 if none.
+	ClassId:      ID,         // ID of window class if specified
+	DockOrder:    i16,        // Order of the last time the window was visible within its DockNode. This is used to reorder windows that are reappearing on the same frame. Same value between windows that were active and windows that were none are possible.
+	LastUsedDate: PackedDate,
+	Collapsed:    bool,
+	IsChild:      bool,
+	WantApply:    bool,       // Set when loaded from .ini data (to enable merging/loading .ini data into an already running context)
+	WantDelete:   bool,       // Set to invalidate/delete the settings entry
+}
+
+SettingsCleanupArgs :: struct {
+	TypeHashFilter:                       ID,   // Set to restrict cleanup to a given .ini type, e.g. == ImHashStr("Window"), ImHashStr("Table"). Otherwise every types supporting Cleanup will be affected.
+	DiscardOlderThanMonths:               i32,  // Enable to discard entries older than XX months.
+	DiscardWhenMissingDate:               bool, // Enable to discard entries missing a date.
+	DiscardAll:                           bool, // Enable to discard all entries = same as calling ClearIniSettings() except it may be filtered.
+	SetCurrentSessionDateToAll:           bool, // Enable to write current SessionDate to all supporting entries. // Let us know in #9460 if you use this.
+	SetCurrentSessionDateWhenMissingDate: bool, // Enable to write current SessionDate to all supporting entries missing a date. // Let us know in #9460 if you use this.
+	_DiscardOlderThanDate:                i32,  // [Internal]
 }
 
 SettingsHandler :: struct {
@@ -1374,6 +1415,7 @@ SettingsHandler :: struct {
 	ReadLineFn: proc "c" (ctx: ^Context, handler: ^SettingsHandler, entry: rawptr, line: cstring), // Read: Called for every line of text within an ini entry
 	ApplyAllFn: proc "c" (ctx: ^Context, handler: ^SettingsHandler),                               // Read: Called after reading (in registration order)
 	WriteAllFn: proc "c" (ctx: ^Context, handler: ^SettingsHandler, out_buf: ^TextBuffer),         // Write: Output every entries into 'out_buf'
+	CleanupFn:  proc "c" (ctx: ^Context, handler: ^SettingsHandler, args: ^SettingsCleanupArgs),   // Cleanup/patch settings
 	UserData:   rawptr,
 }
 
@@ -1396,21 +1438,23 @@ DebugAllocInfo :: struct {
 }
 
 MetricsConfig :: struct {
-	ShowDebugLog:             bool,
-	ShowIDStackTool:          bool,
-	ShowWindowsRects:         bool,
-	ShowWindowsBeginOrder:    bool,
-	ShowTablesRects:          bool,
-	ShowDrawCmdMesh:          bool,
-	ShowDrawCmdBoundingBoxes: bool,
-	ShowTextEncodingViewer:   bool,
-	ShowTextureUsedRect:      bool,
-	ShowDockingNodes:         bool,
-	ShowWindowsRectsType:     i32,
-	ShowTablesRectsType:      i32,
-	HighlightMonitorIdx:      i32,
-	HighlightViewportID:      ID,
-	ShowFontPreview:          bool,
+	ShowDebugLog:                bool,
+	ShowIDStackTool:             bool,
+	ShowWindowsRects:            bool,
+	ShowWindowsBeginOrder:       bool,
+	ShowTablesRects:             bool,
+	ShowDrawCmdMesh:             bool,
+	ShowDrawCmdBoundingBoxes:    bool,
+	ShowTextEncodingViewer:      bool,
+	ShowTextureUsedRect:         bool,
+	ShowDockingNodes:            bool,
+	ShowWindowsRectsType:        i32,
+	ShowTablesRectsType:         i32,
+	HighlightMonitorIdx:         i32,
+	HighlightViewportID:         ID,
+	SettingsDiscardMonths:       i32,
+	SettingsHighlightOldEntries: bool,
+	ShowFontPreview:             bool,
 }
 
 StackLevelInfo :: struct {
@@ -1469,7 +1513,7 @@ Context :: struct {
 	FontSize:                           f32,                 // Currently bound font size == line height (== FontSizeBase + externals scales applied in the UpdateCurrentFontSize() function).
 	FontSizeBase:                       f32,                 // Font size before scaling == style.FontSizeBase == value passed to PushFont() when specified.
 	FontBakedScale:                     f32,                 // == FontBaked->Size / FontSize. Scale factor over baked size. Rarely used nowadays, very often == 1.0f.
-	FontRasterizerDensity:              f32,                 // Current font density. Used by all calls to GetFontBaked().
+	CurrentPixelDensity:                f32,                 // Current font density. Used by all calls to GetFontBaked().
 	CurrentDpiScale:                    f32,                 // Current window/viewport DpiScale == CurrentViewport->DpiScale
 	DrawListSharedData:                 DrawListSharedData,
 	WithinEndChildID:                   ID,                  // Set within EndChild()
@@ -1502,6 +1546,7 @@ Context :: struct {
 	WheelingWindowWheelRemainder:   Vec2,
 	WheelingAxisAvg:                Vec2,
 	// Item/widgets state and tracking information
+	MixedValueLabel:                 cstring,             // Value replacement when displaying a mixed value. Default to "-" (Unreal uses "Multiple values", Unity uses "---"). May be interpreted as a format: must not contain single %. Set to NULL to display original value.
 	DebugDrawIdConflictsId:          ID,                  // Set when we detect multiple items with the same identifier
 	DebugHookIdInfoId:               ID,                  // Will call core hooks: DebugHookIdInfo() from GetID functions, used by ID Stack Tool [next HoveredId/ActiveId to not pull in an extra cache-line]
 	HoveredId:                       ID,                  // Hovered widget, filled during the frame
@@ -1512,10 +1557,13 @@ Context :: struct {
 	HoveredIdAllowOverlap:           bool,
 	HoveredIdIsDisabled:             bool,                // At least one widget passed the rect test, but has been discarded by disabled flag or popup inhibit. May be true even if HoveredId == 0.
 	ItemUnclipByLog:                 bool,                // Disable ItemAdd() clipping, essentially a memory-locality friendly copy of LogEnabled
+	AnyIdHasBeenEditedThisFrame:     bool,
 	ActiveId:                        ID,                  // Active widget
 	ActiveIdIsAlive:                 ID,                  // Active widget has been seen this frame (we can't use a bool as the ActiveId may change within the frame)
 	ActiveIdTimer:                   f32,
 	ActiveIdIsJustActivated:         bool,                // Set at the time of activation for one frame
+	ActiveIdWasSelected:             bool,                // Active ID was selected at the time of activating
+	ActiveIdWasSoleSelected:         bool,                // Active ID was sole selection at the time of activating
 	ActiveIdAllowOverlap:            bool,                // Active widget allows another widget to steal active id (generally for overlapping widgets, but not always)
 	ActiveIdNoClearOnFocusLoss:      bool,                // Disable losing active id if the active id window gets unfocused.
 	ActiveIdHasBeenPressedBefore:    bool,                // Track whether the active id led to a press (this is to allow changing between PressOnClick and PressOnRelease without pressing twice). Used by range_select branch.
@@ -1532,6 +1580,8 @@ Context :: struct {
 	ActiveIdValueOnActivation:       DataTypeStorage,     // Backup of initial value at the time of activation. ONLY SET BY SPECIFIC WIDGETS: DragXXX and SliderXXX.
 	LastActiveId:                    ID,                  // Store the last non-zero ActiveId, useful for animation.
 	LastActiveIdTimer:               f32,                 // Store the last non-zero ActiveId timer since the beginning of activation, useful for animation.
+	LastActiveIdWasSelected:         bool,
+	LastActiveIdWasSoleSelected:     bool,
 	// Key/Input Ownership + Shortcut Routing system
 	// - The idea is that instead of "eating" a given key, we can link to an owner.
 	// - Input query can then read input by specifying ImGuiKeyOwner_Any (== 0), ImGuiKeyOwner_NoOwner (== -1) or a custom ID.
@@ -1631,6 +1681,7 @@ Context :: struct {
 	NavJustMovedToFocusScopeId:     ID,       // Just navigated to this focus scope id (result of a successfully MoveRequest).
 	NavJustMovedToKeyMods:          KeyChord,
 	NavJustMovedToIsTabbing:        bool,     // Copy of ImGuiNavMoveFlags_IsTabbing. Maybe we should store whole flags.
+	NavJustMovedToIsInit:           bool,     // Copy of ImGuiNavMoveFlags_IsTabbing. Maybe we should store whole flags.
 	NavJustMovedToHasSelectionData: bool,     // Copy of move result's ItemFlags & ImGuiItemFlags_HasSelectionUserData). Maybe we should just store ImGuiNavItemData.
 	// Navigation: extra config options (will be made public eventually)
 	// - Tabbing (Tab, Shift+Tab) and Windowing (Ctrl+Tab, Ctrl+Shift+Tab) are enabled REGARDLESS of ImGuiConfigFlags_NavEnableKeyboard being set.
@@ -1717,7 +1768,6 @@ Context :: struct {
 	DataTypeZeroValue:                DataTypeStorage,           // 0 for all data types
 	BeginMenuDepth:                   i32,
 	BeginComboDepth:                  i32,
-	ColorEditOptions:                 ColorEditFlags,            // Store user options for color edit widgets
 	ColorEditCurrentID:               ID,                        // Set temporarily while inside of the parent-most ColorEdit4/ColorPicker4 (because they call each others).
 	ColorEditSavedID:                 ID,                        // ID we are saving/restoring HS for
 	ColorEditSavedHue:                f32,                       // Backup of last Hue associated to LastColor, so we can restore Hue in lossy RGB<>HSV round trips
@@ -1751,6 +1801,7 @@ Context :: struct {
 	DockContext:               DockContext,
 	DockNodeWindowMenuHandler: proc "c" (ctx: ^Context, node: ^DockNode, tab_bar: ^TabBar),
 	// Settings
+	SessionDate:        PackedDate,                      // Packed copy of platform_io.Platform_SessionDate, when valid.
 	SettingsLoaded:     bool,
 	SettingsDirtyTimer: f32,                             // Save .ini Settings to memory when time reaches zero
 	SettingsIniData:    TextBuffer,                      // In memory .ini settings
@@ -1851,7 +1902,7 @@ WindowTempData :: struct {
 	MenuBarOffset:                 Vec2,             // MenuBarOffset.x is sort of equivalent of a per-layer CursorPos.x, saved/restored as we switch to the menu bar. The only situation when MenuBarOffset.y is > 0 if when (SafeAreaPadding.y > FramePadding.y), often used on TVs.
 	MenuColumns:                   MenuColumns,      // Simplified columns storage for menu items measurement
 	TreeDepth:                     i32,              // Current tree depth.
-	TreeHasStackDataDepthMask:     u32,              // Store whether given depth has ImGuiTreeNodeStackData data. Could be turned into a ImU64 if necessary.
+	TreeHasStackDataDepthMask:     u32,              // Store whether given depth has ImGuiTreeNodeStackData data. Could be turned into a ImU64 if necessary. Sync any changes with TREE_NODE_MAX_DEPTH/TREE_NODE_GET_DEPTH_MASK!
 	TreeRecordsClippedNodesY2Mask: u32,              // Store whether we should keep recording Y2. Cleared when passing clip max. Equivalent TreeHasStackDataDepthMask value should always be set.
 	ChildWindows:                  Vector_WindowPtr,
 	StateStorage:                  ^Storage,         // Current persistent per-window storage (store e.g. tree node open/close state)
@@ -2064,7 +2115,7 @@ TabBar :: struct {
 	TabsNames:                       TextBuffer,     // For non-docking tab bar we re-append names in a contiguous buffer.
 }
 
-// [Internal] sizeof() ~ 112
+// [Internal] sizeof() ~ 120
 // We use the terminology "Enabled" to refer to a column that is not Hidden by user/api.
 // We use the terminology "Clipped" to refer to a column that is out of sight because of scrolling/clipping.
 // This is in contrast with some user-facing api such as IsItemVisible() / IsRectVisible() which use "Visible" to mean "not clipped".
@@ -2079,7 +2130,8 @@ TableColumn :: struct {
 	StretchWeight:            f32,                 // Master width weight when (Flags & _WidthStretch). Often around ~1.0f initially.
 	InitStretchWeightOrWidth: f32,                 // Value passed to TableSetupColumn(). For Width it is a content width (_without padding_).
 	ClipRect:                 Rect,                // Clipping rectangle for the column
-	UserID:                   ID,                  // Optional, value passed to TableSetupColumn()
+	ID_:                      ID,                  // Hash of column name (ignoring top of ID stack), used for .ini persistence when available.
+	UserData:                 ID,                  // (Optional) User data value passed to TableSetupColumn()
 	WorkMinX:                 f32,                 // Contents region min ~(MinX + CellPaddingX + CellSpacingX1) == cursor start position when entering column
 	WorkMaxX:                 f32,                 // Contents region max ~(MaxX - CellPaddingX - CellSpacingX2)
 	ItemWidth:                f32,                 // Current item width for the column, preserved across rows
@@ -2104,13 +2156,38 @@ TableColumn :: struct {
 	IsRequestOutput:          bool,                // Return value for TableSetColumnIndex() / TableNextColumn(): whether we request user to output contents or not.
 	IsSkipItems:              bool,                // Do we want item submissions to this column to be completely ignored (no layout will happen).
 	IsPreserveWidthAuto:      bool,
+	IsJustCreated:            bool,
+	IsLoadedSettings:         bool,
+	IsNeedReconcileSrc:       bool,
+	IsNeedReconcileDst:       bool,
 	NavLayerCurrent:          i8,                  // ImGuiNavLayer in 1 byte
-	AutoFitQueue:             u8,                  // Queue of 8 values for the next 8 frames to request auto-fit
-	CannotSkipItemsQueue:     u8,                  // Queue of 8 values for the next 8 frames to disable Clipped/SkipItem
+	AutoFitQueue:             u8,                  // Queue of 4 values for the next 4 frames to request auto-fit
+	CannotSkipItemsQueue:     u8,                  // Queue of 4 values for the next 4 frames to disable Clipped/SkipItem
 	SortDirection:            u8,                  // ImGuiSortDirection_Ascending or ImGuiSortDirection_Descending
 	SortDirectionsAvailCount: u8,                  // Number of available sort directions (0 to 3)
 	SortDirectionsAvailMask:  u8,                  // Mask of available sort directions (1-bit each)
 	SortDirectionsAvailList:  u8,                  // Ordered list of available sort directions (2-bits each, total 8-bits)
+}
+
+// Passed to TableSetupColumn()
+// sizeof() ~ 24+120 bytes
+TableReconcileColumnData :: struct {
+	// Setup data
+	ID_:               ID,
+	NameOffset:        i16,
+	Flags:             TableColumnFlags,
+	InitWidthOrWeight: f32,
+	UserData:          ID,
+	// Reconcile data
+	ColumnNewIdx:  TableColumnIdx, // Index in the current table.
+	ColumnOldIdx:  TableColumnIdx, // Index in the previous frame table.
+	ColumnOldData: TableColumn,    // Full backup of the column. Could be avoided by storing 1 of them and applying reconcile in the right order. Not worth bothering.
+}
+
+Vector_TableReconcileColumnData :: struct { // Instantiation of ImVector<ImGuiTableReconcileColumnData>
+	Size:     i32,
+	Capacity: i32,
+	Data:     ^TableReconcileColumnData,
 }
 
 // Transient cell data stored per row.
@@ -2205,9 +2282,9 @@ Table :: struct {
 	DrawSplitter:               ^DrawListSplitter,           // Shortcut to TempData->DrawSplitter while in table. Isolate draw commands per columns to avoid switching clip rect constantly
 	InstanceDataFirst:          TableInstanceData,
 	InstanceDataExtra:          Vector_TableInstanceData,    // FIXME-OPT: Using a small-vector pattern would be good.
-	SortSpecsSingle:            TableColumnSortSpecs,
-	SortSpecsMulti:             Vector_TableColumnSortSpecs, // FIXME-OPT: Using a small-vector pattern would be good.
 	SortSpecs:                  TableSortSpecs,              // Public facing sorts specs, this is what we return in TableGetSortSpecs()
+	SortSpecsMulti:             Vector_TableColumnSortSpecs, // FIXME-OPT: Using a small-vector pattern would be good.
+	SortSpecsSingle:            TableColumnSortSpecs,
 	SortSpecsCount:             TableColumnIdx,
 	ColumnsEnabledCount:        TableColumnIdx,              // Number of enabled columns (<= ColumnsCount)
 	ColumnsEnabledFixedCount:   TableColumnIdx,              // Number of enabled columns using fixed width (<= ColumnsCount)
@@ -2239,7 +2316,9 @@ Table :: struct {
 	NavLayer:                   i8,                          // ImGuiNavLayer at the time of BeginTable().
 	IsLayoutLocked:             bool,                        // Set by TableUpdateLayout() which is called when beginning the first row.
 	IsInsideRow:                bool,                        // Set when inside TableBeginRow()/TableEndRow().
+	IsNewTable:                 bool,
 	IsInitializing:             bool,
+	IsReconcileMode:            bool,
 	IsSortSpecsDirty:           bool,
 	IsUsingHeaders:             bool,                        // Set when the first row had the ImGuiTableRowFlags_Headers flag.
 	IsContextPopupOpen:         bool,                        // Set when default context menu is open (also see: ContextPopupColumn, InstanceInteracted).
@@ -2247,8 +2326,10 @@ Table :: struct {
 	IsSettingsRequestLoad:      bool,
 	IsSettingsDirty:            bool,                        // Set when table settings have changed and needs to be reported into ImGuiTableSettings data.
 	IsDefaultDisplayOrder:      bool,                        // Set when display order is unchanged from default (DisplayOrder contains 0...Count-1)
-	IsResetAllRequest:          bool,
+	IsDefaultVisibility:        bool,                        // Set when enabled/visibility is unchanged from default
+	IsResetAllRequest:          bool,                        // Set to queue a call to TableResetSettings() in BeginTable()
 	IsResetDisplayOrderRequest: bool,
+	IsResetVisibilityRequest:   bool,
 	IsUnfrozenRows:             bool,                        // Set when we got past the frozen row.
 	IsDefaultSizingPolicy:      bool,                        // Set if user didn't explicitly set a sizing policy in BeginTable()
 	IsActiveIdAliveBeforeTable: bool,
@@ -2263,35 +2344,40 @@ Table :: struct {
 // - Accessing those requires chasing an extra pointer so for very frequently used data we leave them in the main table structure.
 // - We also leave out of this structure data that tend to be particularly useful for debugging/metrics.
 // FIXME-TABLE: more transient data could be stored in a stacked ImGuiTableTempData: e.g. SortSpecs.
-// sizeof() ~ 136 bytes.
+// sizeof() ~ 176 bytes.
 TableTempData :: struct {
-	WindowID:                     ID,                     // Shortcut to g.Tables[TableIndex]->OuterWindow->ID.
-	TableIndex:                   i32,                    // Index in g.Tables.Buf[] pool
-	LastTimeActive:               f32,                    // Last timestamp this structure was used
-	AngledHeadersExtraWidth:      f32,                    // Used in EndTable()
-	AngledHeadersRequests:        Vector_TableHeaderData, // Used in TableAngledHeadersRow()
-	UserOuterSize:                Vec2,                   // outer_size.x passed to BeginTable()
+	WindowID:                ID,                     // Shortcut to g.Tables[TableIndex]->OuterWindow->ID.
+	TableIndex:              i32,                    // Index in g.Tables.Buf[] pool
+	LastTimeActive:          f32,                    // Last timestamp this structure was used
+	AngledHeadersExtraWidth: f32,                    // Used in EndTable()
+	AngledHeadersRequests:   Vector_TableHeaderData, // Used in TableAngledHeadersRow() // FIXME: Single instance is enough?
+	// Topology change
+	ReconcileColumnsRequests:     Vector_TableReconcileColumnData, // Used in TableSetupColumn(), TableUpdateLayout(). Cleared every frame.
+	OldColumnsRawData:            rawptr,                          // Used in BeginTable() -> TableUpdateLayout() when resizing.
+	OldColumnsData:               Span_ImGuiTableColumn,
+	UserOuterSize:                Vec2,                            // outer_size.x passed to BeginTable()
 	DrawSplitter:                 DrawListSplitter,
-	HostBackupWorkRect:           Rect,                   // Backup of InnerWindow->WorkRect at the end of BeginTable()
-	HostBackupParentWorkRect:     Rect,                   // Backup of InnerWindow->ParentWorkRect at the end of BeginTable()
-	HostBackupPrevLineSize:       Vec2,                   // Backup of InnerWindow->DC.PrevLineSize at the end of BeginTable()
-	HostBackupCurrLineSize:       Vec2,                   // Backup of InnerWindow->DC.CurrLineSize at the end of BeginTable()
-	HostBackupCursorMaxPos:       Vec2,                   // Backup of InnerWindow->DC.CursorMaxPos at the end of BeginTable()
-	HostBackupColumnsOffset:      Vec1,                   // Backup of OuterWindow->DC.ColumnsOffset at the end of BeginTable()
-	HostBackupItemWidth:          f32,                    // Backup of OuterWindow->DC.ItemWidth at the end of BeginTable()
-	HostBackupItemWidthStackSize: i32,                    //Backup of OuterWindow->DC.ItemWidthStack.Size at the end of BeginTable()
+	HostBackupWorkRect:           Rect,                            // Backup of InnerWindow->WorkRect at the end of BeginTable()
+	HostBackupParentWorkRect:     Rect,                            // Backup of InnerWindow->ParentWorkRect at the end of BeginTable()
+	HostBackupPrevLineSize:       Vec2,                            // Backup of InnerWindow->DC.PrevLineSize at the end of BeginTable()
+	HostBackupCurrLineSize:       Vec2,                            // Backup of InnerWindow->DC.CurrLineSize at the end of BeginTable()
+	HostBackupCursorMaxPos:       Vec2,                            // Backup of InnerWindow->DC.CursorMaxPos at the end of BeginTable()
+	HostBackupColumnsOffset:      Vec1,                            // Backup of OuterWindow->DC.ColumnsOffset at the end of BeginTable()
+	HostBackupItemWidth:          f32,                             // Backup of OuterWindow->DC.ItemWidth at the end of BeginTable()
+	HostBackupItemWidthStackSize: i32,                             //Backup of OuterWindow->DC.ItemWidthStack.Size at the end of BeginTable()
 }
 
 // sizeof() ~ 16
 TableColumnSettings :: struct {
 	WidthOrWeight: f32,
-	UserID:        ID,
+	ID_:           ID,
 	Index:         TableColumnIdx,
 	DisplayOrder:  TableColumnIdx,
 	SortOrder:     TableColumnIdx,
 	SortDirection: u8,
-	IsEnabled:     i8,             // "Visible" in ini file
+	IsEnabled:     i8,             // "Visible" in .ini file
 	IsStretch:     u8,
+	IsLoaded:      bool,           // Using during loading to mark finding a matching column.
 }
 
 // This is designed to be stored in a single ImChunkStream (1 header followed by N ImGuiTableColumnSettings, etc.)
@@ -2301,6 +2387,7 @@ TableSettings :: struct {
 	RefScale:        f32,            // Reference scale to be able to rescale columns on font/dpi changes.
 	ColumnsCount:    TableColumnIdx,
 	ColumnsCountMax: TableColumnIdx, // Maximum number of columns this settings instance can store, we can recycle a settings instance with lower number of columns but not higher
+	LastUsedDate:    PackedDate,
 	WantApply:       bool,           // Set when loaded from .ini data (to enable merging/loading .ini data into an already running context)
 }
 
@@ -2308,15 +2395,16 @@ TableSettings :: struct {
 // This structure is likely to evolve as we add support for incremental atlas updates.
 // Conceptually this could be public, but API is still going to be evolve.
 FontLoader :: struct {
-	Name:                 cstring,
-	LoaderInit:           proc "c" (atlas: ^FontAtlas) -> bool,
-	LoaderShutdown:       proc "c" (atlas: ^FontAtlas),
-	FontSrcInit:          proc "c" (atlas: ^FontAtlas, src: ^FontConfig) -> bool,
-	FontSrcDestroy:       proc "c" (atlas: ^FontAtlas, src: ^FontConfig),
-	FontSrcContainsGlyph: proc "c" (atlas: ^FontAtlas, src: ^FontConfig, codepoint: Wchar) -> bool,
-	FontBakedInit:        proc "c" (atlas: ^FontAtlas, src: ^FontConfig, baked: ^FontBaked, loader_data_for_baked_src: rawptr) -> bool,
-	FontBakedDestroy:     proc "c" (atlas: ^FontAtlas, src: ^FontConfig, baked: ^FontBaked, loader_data_for_baked_src: rawptr),
-	FontBakedLoadGlyph:   proc "c" (atlas: ^FontAtlas, src: ^FontConfig, baked: ^FontBaked, loader_data_for_baked_src: rawptr, codepoint: Wchar, out_glyph: ^FontGlyph, out_advance_x: ^f32) -> bool,
+	Name:                              cstring,
+	LoaderInit:                        proc "c" (atlas: ^FontAtlas) -> bool,
+	LoaderShutdown:                    proc "c" (atlas: ^FontAtlas),
+	FontSrcInit:                       proc "c" (atlas: ^FontAtlas, src: ^FontConfig) -> bool,
+	FontSrcDestroy:                    proc "c" (atlas: ^FontAtlas, src: ^FontConfig),
+	FontSrcGetGlyphIndexFromCodepoint: proc "c" (atlas: ^FontAtlas, src: ^FontConfig, codepoint: Wchar) -> i32,                                                                                                    // Required
+	FontSrcContainsGlyph:              proc "c" (atlas: ^FontAtlas, src: ^FontConfig, glyph_index: i32) -> bool,
+	FontBakedInit:                     proc "c" (atlas: ^FontAtlas, src: ^FontConfig, baked: ^FontBaked, loader_data_for_baked_src: rawptr) -> bool,
+	FontBakedDestroy:                  proc "c" (atlas: ^FontAtlas, src: ^FontConfig, baked: ^FontBaked, loader_data_for_baked_src: rawptr),
+	FontBakedLoadGlyph:                proc "c" (atlas: ^FontAtlas, src: ^FontConfig, baked: ^FontBaked, loader_data_for_baked_src: rawptr, glyph_index: i32, out_glyph: ^FontGlyph, out_advance_x: ^f32) -> bool, // Required
 	// Size of backend data, Per Baked * Per Source. Buffers are managed by core to avoid excessive allocations.
 	// FIXME: At this point the two other types of buffers may be managed by core to be consistent?
 	FontBakedSrcLoaderDataSize: uint,
@@ -2389,8 +2477,13 @@ FontAtlasBuilder :: struct {
 	BakedMap:            Storage,                     // BakedId --> ImFontBaked*
 	BakedDiscardedCount: i32,
 	// Custom rectangle identifiers
-	PackIdMouseCursors: FontAtlasRectId, // White pixel + mouse cursors. Also happen to be fallback in case of packing failure.
-	PackIdLinesTexData: FontAtlasRectId,
+	PackIdMouseCursors:     FontAtlasRectId, // White pixel + mouse cursors. Also happen to be fallback in case of packing failure.
+	PackIdLinesTexData:     FontAtlasRectId,
+	PackIdLineFractTexData: FontAtlasRectId,
+	PackIdCornersTexData:   FontAtlasRectId,
+	// Cached UV coordinates
+	TexUvLines:   [46]Vec4, // UVs for baked anti-aliased lines (u0, u1, v, 1/thickness)
+	TexUvCorners: [64]Vec4, // UVs for baked anti-aliased corners (0= fill, 1> stroke thickness)
 }
 
 
@@ -2474,12 +2567,21 @@ foreign lib {
 	@(link_name="cImSign")                              cImSign                              :: proc(x: f32) -> f32                                                                                                                                                                                        --- // Sign operator - returns -1, 0 or 1 based on sign of argument
 	@(link_name="cImSignDouble")                        cImSignDouble                        :: proc(x: f64) -> f64                                                                                                                                                                                        ---
 	@(link_name="cImRsqrt")                             cImRsqrt                             :: proc(x: f32) -> f32                                                                                                                                                                                        ---
-	@(link_name="cImRsqrtFloat")                        cImRsqrtFloat                        :: proc(x: f32) -> f32                                                                                                                                                                                        ---
-	@(link_name="cImRsqrtDouble")                       cImRsqrtDouble                       :: proc(x: f64) -> f64                                                                                                                                                                                        ---
+	// Converge to more precise solution using single step of Newton-Raphson method, repeating increases precision
+	@(link_name="cImRsqrtPrecise") cImRsqrtPrecise :: proc(x: f32) -> f32 ---
+	@(link_name="cImRsqrtDouble")  cImRsqrtDouble  :: proc(x: f64) -> f64 ---
+	// - ImMin/ImMax/ImClamp/ImLerp/ImSwap are used by widgets which support variety of types: signed/unsigned int/long long float/double
+	// (Specialized version ensure that runtime-check pragmas/macros are applied with caller settings. Template version are less reliable in this regards)
+	@(link_name="cImMin")        cImMin        :: proc(lhs: i32, rhs: i32) -> i32       ---
+	@(link_name="cImMax")        cImMax        :: proc(lhs: i32, rhs: i32) -> i32       ---
+	@(link_name="cImClamp")      cImClamp      :: proc(v: i32, mn: i32, mx: i32) -> i32 ---
+	@(link_name="cImMinFloat")   cImMinFloat   :: proc(lhs: f32, rhs: f32) -> f32       ---
+	@(link_name="cImMaxFloat")   cImMaxFloat   :: proc(lhs: f32, rhs: f32) -> f32       ---
+	@(link_name="cImClampFloat") cImClampFloat :: proc(v: f32, mn: f32, mx: f32) -> f32 ---
 	// - Misc maths helpers
-	@(link_name="cImMin")                                    cImMin                                    :: proc(lhs: Vec2, rhs: Vec2) -> Vec2                      ---
-	@(link_name="cImMax")                                    cImMax                                    :: proc(lhs: Vec2, rhs: Vec2) -> Vec2                      ---
-	@(link_name="cImClamp")                                  cImClamp                                  :: proc(v: Vec2, mn: Vec2, mx: Vec2) -> Vec2               ---
+	@(link_name="cImMinImVec2")                              cImMinImVec2                              :: proc(lhs: Vec2, rhs: Vec2) -> Vec2                      ---
+	@(link_name="cImMaxImVec2")                              cImMaxImVec2                              :: proc(lhs: Vec2, rhs: Vec2) -> Vec2                      ---
+	@(link_name="cImClampImVec2")                            cImClampImVec2                            :: proc(v: Vec2, mn: Vec2, mx: Vec2) -> Vec2               ---
 	@(link_name="cImLerp")                                   cImLerp                                   :: proc(a: Vec2, b: Vec2, t: f32) -> Vec2                  ---
 	@(link_name="cImLerpImVec2")                             cImLerpImVec2                             :: proc(a: Vec2, b: Vec2, t: Vec2) -> Vec2                 ---
 	@(link_name="cImLerpImVec4")                             cImLerpImVec4                             :: proc(a: Vec4, b: Vec4, t: f32) -> Vec4                  ---
@@ -2492,7 +2594,9 @@ foreign lib {
 	@(link_name="cImFloor")                                  cImFloor                                  :: proc(f: f32) -> f32                                     --- // Decent replacement for floorf()
 	@(link_name="cImFloorImVec2")                            cImFloorImVec2                            :: proc(v: Vec2) -> Vec2                                   ---
 	@(link_name="cImTrunc64")                                cImTrunc64                                :: proc(f: f32) -> f32                                     ---
-	@(link_name="cImRound64")                                cImRound64                                :: proc(f: f32) -> f32                                     --- // FIXME: Positive values only.
+	@(link_name="cImRoundPositive64")                        cImRoundPositive64                        :: proc(f: f32) -> f32                                     --- // Positive values only.
+	@(link_name="cImRoundSigned64")                          cImRoundSigned64                          :: proc(f: f32) -> f32                                     ---
+	@(link_name="cImCeilFast")                               cImCeilFast                               :: proc(f: f32) -> f32                                     --- // Consider using the bit-hack version (search for "0x1p120f").
 	@(link_name="cImModPositive")                            cImModPositive                            :: proc(a: i32, b: i32) -> i32                             ---
 	@(link_name="cImDot")                                    cImDot                                    :: proc(a: Vec2, b: Vec2) -> f32                           ---
 	@(link_name="cImRotate")                                 cImRotate                                 :: proc(v: Vec2, cos_a: f32, sin_a: f32) -> Vec2           ---
@@ -2501,10 +2605,13 @@ foreign lib {
 	@(link_name="cImMul")                                    cImMul                                    :: proc(lhs: Vec2, rhs: Vec2) -> Vec2                      ---
 	@(link_name="cImIsFloatAboveGuaranteedIntegerPrecision") cImIsFloatAboveGuaranteedIntegerPrecision :: proc(f: f32) -> bool                                    ---
 	@(link_name="cImExponentialMovingAverage")               cImExponentialMovingAverage               :: proc(avg: f32, sample: f32, n: i32) -> f32              ---
+	@(link_name="cImIsTruncated")                            cImIsTruncated                            :: proc(x: f32) -> bool                                    ---
+	// Returns true if all parameters are whole numbers.
+	@(link_name="cImIsTruncated4") cImIsTruncated4 :: proc(x: f32, y: f32, z: f32, w: f32) -> bool ---
 	// Helpers: Geometry
 	@(link_name="cImBezierCubicCalc")                    cImBezierCubicCalc                  :: proc(p1: Vec2, p2: Vec2, p3: Vec2, p4: Vec2, t: f32) -> Vec2                     ---
 	@(link_name="cImBezierCubicClosestPoint")            cImBezierCubicClosestPoint          :: proc(p1: Vec2, p2: Vec2, p3: Vec2, p4: Vec2, p: Vec2, num_segments: i32) -> Vec2 --- // For curves with explicit number of segments
-	@(link_name="cImBezierCubicClosestPointCasteljau")   cImBezierCubicClosestPointCasteljau :: proc(p1: Vec2, p2: Vec2, p3: Vec2, p4: Vec2, p: Vec2, tess_tol: f32) -> Vec2     --- // For auto-tessellated curves you can use tess_tol = style.CurveTessellationTol
+	@(link_name="cImBezierCubicClosestPointCasteljau")   cImBezierCubicClosestPointCasteljau :: proc(p1: Vec2, p2: Vec2, p3: Vec2, p4: Vec2, p: Vec2, max_error: f32) -> Vec2    --- // For auto-tessellated curves you can use max_error = style.CurveTessellationMaxError
 	@(link_name="cImBezierQuadraticCalc")                cImBezierQuadraticCalc              :: proc(p1: Vec2, p2: Vec2, p3: Vec2, t: f32) -> Vec2                               ---
 	@(link_name="cImLineClosestPoint")                   cImLineClosestPoint                 :: proc(a: Vec2, b: Vec2, p: Vec2) -> Vec2                                          ---
 	@(link_name="cImTriangleContainsPoint")              cImTriangleContainsPoint            :: proc(a: Vec2, b: Vec2, _c: Vec2, p: Vec2) -> bool                                ---
@@ -2557,6 +2664,9 @@ foreign lib {
 	@(link_name="ImGuiTextIndex_get_line_begin")         TextIndex_get_line_begin            :: proc(self: ^TextIndex, base: cstring, n: i32) -> cstring                         ---
 	@(link_name="ImGuiTextIndex_get_line_end")           TextIndex_get_line_end              :: proc(self: ^TextIndex, base: cstring, n: i32) -> cstring                         ---
 	@(link_name="ImGuiTextIndex_append")                 TextIndex_append                    :: proc(self: ^TextIndex, base: cstring, old_size: i32, new_size: i32)              ---
+	@(link_name="ImGuiPackedDate_IsValid")               PackedDate_IsValid                  :: proc(self: ^PackedDate) -> bool                                                  ---
+	@(link_name="ImGuiPackedDate_Unpack")                PackedDate_Unpack                   :: proc(self: ^PackedDate) -> i32                                                   --- // Unpack
+	@(link_name="ImGuiPackedDate_SubtractMonths")        PackedDate_SubtractMonths           :: proc(self: ^PackedDate, m: i32)                                                  --- // FIXME-OPT: Stupid but enough for what we do with it.
 	// Helper: ImGuiStorage
 	@(link_name="cImLowerBound")                                      cImLowerBound                                    :: proc(in_begin: ^StoragePair, in_end: ^StoragePair, key: ID) -> ^StoragePair              ---
 	@(link_name="ImDrawListSharedData_SetCircleTessellationMaxError") DrawListSharedData_SetCircleTessellationMaxError :: proc(self: ^DrawListSharedData, max_error: f32)                                          ---
@@ -2631,6 +2741,80 @@ foreign lib {
 	@(link_name="ImGuiWindow_TitleBarRect")             Window_TitleBarRect             :: proc(self: ^Window) -> Rect                        ---
 	@(link_name="ImGuiWindow_MenuBarRect")              Window_MenuBarRect              :: proc(self: ^Window) -> Rect                        ---
 	@(link_name="ImGuiTableSettings_GetColumnSettings") TableSettings_GetColumnSettings :: proc(self: ^TableSettings) -> ^TableColumnSettings ---
+	// Tables: Candidates for public API
+	@(link_name="ImGui_TableOpenContextMenu")              TableOpenContextMenu              :: proc(column_n: i32 = -1)                                                                    ---
+	@(link_name="ImGui_TableSetColumnWidth")               TableSetColumnWidth               :: proc(column_n: i32, width: f32)                                                             ---
+	@(link_name="ImGui_TableSetColumnSortDirection")       TableSetColumnSortDirection       :: proc(column_n: i32, sort_direction: SortDirection, append_to_sort_specs: bool)              ---
+	@(link_name="ImGui_TableGetHoveredRow")                TableGetHoveredRow                :: proc() -> i32                                                                               --- // Retrieve *PREVIOUS FRAME* hovered row. This difference with TableGetHoveredColumn() is the reason why this is not public yet.
+	@(link_name="ImGui_TableGetHeaderRowHeight")           TableGetHeaderRowHeight           :: proc() -> f32                                                                               ---
+	@(link_name="ImGui_TableGetHeaderAngledMaxLabelWidth") TableGetHeaderAngledMaxLabelWidth :: proc() -> f32                                                                               ---
+	@(link_name="ImGui_TablePushBackgroundChannel")        TablePushBackgroundChannel        :: proc()                                                                                      ---
+	@(link_name="ImGui_TablePopBackgroundChannel")         TablePopBackgroundChannel         :: proc()                                                                                      ---
+	@(link_name="ImGui_TablePushColumnChannel")            TablePushColumnChannel            :: proc(column_n: i32)                                                                         ---
+	@(link_name="ImGui_TablePopColumnChannel")             TablePopColumnChannel             :: proc()                                                                                      ---
+	@(link_name="ImGui_TableAngledHeadersRowEx")           TableAngledHeadersRowEx           :: proc(row_id: ID, angle: f32, max_label_width: f32, data: ^TableHeaderData, data_count: i32) ---
+	// Tables: Internals
+	@(link_name="ImGui_GetCurrentTable")                                     GetCurrentTable                                     :: proc() -> ^Table                                                                                                                   ---
+	@(link_name="ImGui_TableFindByID")                                       TableFindByID                                       :: proc(id: ID) -> ^Table                                                                                                             ---
+	@(link_name="ImGui_BeginTableWithID")                                    BeginTableWithID                                    :: proc(name: cstring, id: ID, columns_count: i32, flags: TableFlags = {}, outer_size: Vec2 = {0, 0}, inner_width: f32 = 0.0) -> bool ---
+	@(link_name="ImGui_TableBeginInitMemory")                                TableBeginInitMemory                                :: proc(table: ^Table, columns_count: i32)                                                                                            ---
+	@(link_name="ImGui_TableApplyQueuedRequests")                            TableApplyQueuedRequests                            :: proc(table: ^Table)                                                                                                                ---
+	@(link_name="ImGui_TableSetupDrawChannels")                              TableSetupDrawChannels                              :: proc(table: ^Table)                                                                                                                ---
+	@(link_name="ImGui_TableReconcileColumns")                               TableReconcileColumns                               :: proc(table: ^Table)                                                                                                                ---
+	@(link_name="ImGui_TableUpdateLayout")                                   TableUpdateLayout                                   :: proc(table: ^Table)                                                                                                                ---
+	@(link_name="ImGui_TableUpdateBorders")                                  TableUpdateBorders                                  :: proc(table: ^Table)                                                                                                                ---
+	@(link_name="ImGui_TableUpdateColumnsWeightFromWidth")                   TableUpdateColumnsWeightFromWidth                   :: proc(table: ^Table)                                                                                                                ---
+	@(link_name="ImGui_TableApplyExternalUnclipRect")                        TableApplyExternalUnclipRect                        :: proc(table: ^Table, rect: ^Rect)                                                                                                   ---
+	@(link_name="ImGui_TableDrawBorders")                                    TableDrawBorders                                    :: proc(table: ^Table)                                                                                                                ---
+	@(link_name="ImGui_TableDrawDefaultContextMenu")                         TableDrawDefaultContextMenu                         :: proc(table: ^Table, flags_for_section_to_display: TableFlags)                                                                      ---
+	@(link_name="ImGui_TableBeginContextMenuPopup")                          TableBeginContextMenuPopup                          :: proc(table: ^Table) -> bool                                                                                                        ---
+	@(link_name="ImGui_TableMergeDrawChannels")                              TableMergeDrawChannels                              :: proc(table: ^Table)                                                                                                                ---
+	@(link_name="ImGui_TableGetInstanceData")                                TableGetInstanceData                                :: proc(table: ^Table, instance_no: i32) -> ^TableInstanceData                                                                        ---
+	@(link_name="ImGui_TableGetInstanceID")                                  TableGetInstanceID                                  :: proc(table: ^Table, instance_no: i32) -> ID                                                                                        ---
+	@(link_name="ImGui_TableFixDisplayOrder")                                TableFixDisplayOrder                                :: proc(table: ^Table)                                                                                                                ---
+	@(link_name="ImGui_TableSortSpecsSanitize")                              TableSortSpecsSanitize                              :: proc(table: ^Table)                                                                                                                ---
+	@(link_name="ImGui_TableSortSpecsBuild")                                 TableSortSpecsBuild                                 :: proc(table: ^Table)                                                                                                                ---
+	@(link_name="ImGui_TableInitColumnDefaults")                             TableInitColumnDefaults                             :: proc(table: ^Table, column: ^TableColumn, init_mask: TableColumnFlags)                                                             ---
+	@(link_name="ImGui_TableGetColumnNextSortDirection")                     TableGetColumnNextSortDirection                     :: proc(column: ^TableColumn) -> SortDirection                                                                                        ---
+	@(link_name="ImGui_TableFixColumnSortDirection")                         TableFixColumnSortDirection                         :: proc(table: ^Table, column: ^TableColumn)                                                                                          ---
+	@(link_name="ImGui_TableGetColumnWidthAuto")                             TableGetColumnWidthAuto                             :: proc(table: ^Table, column: ^TableColumn) -> f32                                                                                   ---
+	@(link_name="ImGui_TableBeginRow")                                       TableBeginRow                                       :: proc(table: ^Table)                                                                                                                ---
+	@(link_name="ImGui_TableEndRow")                                         TableEndRow                                         :: proc(table: ^Table)                                                                                                                ---
+	@(link_name="ImGui_TableBeginCell")                                      TableBeginCell                                      :: proc(table: ^Table, column_n: i32)                                                                                                 ---
+	@(link_name="ImGui_TableEndCell")                                        TableEndCell                                        :: proc(table: ^Table)                                                                                                                ---
+	@(link_name="ImGui_TableGetCellBgRect")                                  TableGetCellBgRect                                  :: proc(table: ^Table, column_n: i32) -> Rect                                                                                         ---
+	@(link_name="ImGui_TableGetColumnNameImGuiTablePtr")                     TableGetColumnNameImGuiTablePtr                     :: proc(table: ^Table, column_n: i32) -> cstring                                                                                      ---
+	@(link_name="ImGui_TableGetColumnResizeID")                              TableGetColumnResizeID                              :: proc(table: ^Table, column_n: i32, instance_no: i32 = 0) -> ID                                                                     ---
+	@(link_name="ImGui_TableCalcMaxColumnWidth")                             TableCalcMaxColumnWidth                             :: proc(table: ^Table, column_n: i32) -> f32                                                                                          ---
+	@(link_name="ImGui_TableSetColumnWidthAutoSingle")                       TableSetColumnWidthAutoSingle                       :: proc(table: ^Table, column_n: i32)                                                                                                 ---
+	@(link_name="ImGui_TableSetColumnWidthAutoAll")                          TableSetColumnWidthAutoAll                          :: proc(table: ^Table)                                                                                                                ---
+	@(link_name="ImGui_TableSetColumnDisplayOrder")                          TableSetColumnDisplayOrder                          :: proc(table: ^Table, column_n: i32, dst_order: i32)                                                                                 ---
+	@(link_name="ImGui_TableQueueSetColumnDisplayOrder")                     TableQueueSetColumnDisplayOrder                     :: proc(table: ^Table, column_n: i32, dst_order: i32)                                                                                 ---
+	@(link_name="ImGui_TableRemove")                                         TableRemove                                         :: proc(table: ^Table)                                                                                                                ---
+	@(link_name="ImGui_TableGcCompactTransientBuffers")                      TableGcCompactTransientBuffers                      :: proc(table: ^Table)                                                                                                                ---
+	@(link_name="ImGui_TableGcCompactTransientBuffersImGuiTableTempDataPtr") TableGcCompactTransientBuffersImGuiTableTempDataPtr :: proc(table: ^TableTempData)                                                                                                        ---
+	@(link_name="ImGui_TableGcCompactSettings")                              TableGcCompactSettings                              :: proc()                                                                                                                             ---
+	// Tables: Settings
+	@(link_name="ImGui_TableLoadSettings")               TableLoadSettings               :: proc(table: ^Table)                                                                       ---
+	@(link_name="ImGui_TableLoadSettingsForColumns")     TableLoadSettingsForColumns     :: proc(table: ^Table)                                                                       ---
+	@(link_name="ImGui_TableLoadSettingsForColumn")      TableLoadSettingsForColumn      :: proc(column: ^TableColumn, column_settings: ^TableColumnSettings, load_flags: TableFlags) ---
+	@(link_name="ImGui_TableSaveSettings")               TableSaveSettings               :: proc(table: ^Table)                                                                       ---
+	@(link_name="ImGui_TableResetSettings")              TableResetSettings              :: proc(table: ^Table)                                                                       ---
+	@(link_name="ImGui_TableGetBoundSettings")           TableGetBoundSettings           :: proc(table: ^Table) -> ^TableSettings                                                     ---
+	@(link_name="ImGui_TableSettingsAddSettingsHandler") TableSettingsAddSettingsHandler :: proc()                                                                                    ---
+	@(link_name="ImGui_TableSettingsCreate")             TableSettingsCreate             :: proc(id: ID, columns_count: i32) -> ^TableSettings                                        ---
+	@(link_name="ImGui_TableSettingsFindByID")           TableSettingsFindByID           :: proc(id: ID) -> ^TableSettings                                                            ---
+	// Legacy Columns API (this is not exposed because we will encourage transitioning to the Tables API)
+	@(link_name="ImGui_SetWindowClipRectBeforeSetChannel") SetWindowClipRectBeforeSetChannel :: proc(window: ^Window, clip_rect: Rect)                        ---
+	@(link_name="ImGui_BeginColumns")                      BeginColumns                      :: proc(str_id: cstring, count: i32, flags: OldColumnFlags = {}) --- // setup number of columns. use an identifier to distinguish multiple column sets. close with EndColumns().
+	@(link_name="ImGui_EndColumns")                        EndColumns                        :: proc()                                                        --- // close columns
+	@(link_name="ImGui_PushColumnClipRect")                PushColumnClipRect                :: proc(column_index: i32)                                       ---
+	@(link_name="ImGui_PushColumnsBackground")             PushColumnsBackground             :: proc()                                                        ---
+	@(link_name="ImGui_PopColumnsBackground")              PopColumnsBackground              :: proc()                                                        ---
+	@(link_name="ImGui_GetColumnsID")                      GetColumnsID                      :: proc(str_id: cstring, count: i32) -> ID                       ---
+	@(link_name="ImGui_FindOrCreateColumns")               FindOrCreateColumns               :: proc(window: ^Window, id: ID) -> ^OldColumns                  ---
+	@(link_name="ImGui_GetColumnOffsetFromNorm")           GetColumnOffsetFromNorm           :: proc(columns: ^OldColumns, offset_norm: f32) -> f32           ---
+	@(link_name="ImGui_GetColumnNormFromOffset")           GetColumnNormFromOffset           :: proc(columns: ^OldColumns, offset: f32) -> f32                ---
 	// Windows
 	// We should always have a CurrentWindow in the stack (there is an implicit "Debug" window)
 	// If this ever crashes because g.CurrentWindow is NULL, it means that either:
@@ -2638,7 +2822,7 @@ foreign lib {
 	// - You are calling ImGui functions after ImGui::EndFrame()/ImGui::Render() and before the next ImGui::NewFrame(), which is also illegal.
 	@(link_name="ImGui_GetIOImGuiContextPtr")                       GetIOImGuiContextPtr                       :: proc(ctx: ^Context) -> ^IO                                                                            ---
 	@(link_name="ImGui_GetPlatformIOImGuiContextPtr")               GetPlatformIOImGuiContextPtr               :: proc(ctx: ^Context) -> ^PlatformIO                                                                    ---
-	@(link_name="ImGui_GetScale")                                   GetScale                                   :: proc() -> f32                                                                                         --- // FIXME-DPI: I don't want to formalize this just yet. Because reasons. Please don't use.
+	@(link_name="ImGui_GetScale")                                   GetScale                                   :: proc() -> f32                                                                                         --- // FIXME-DPI: PLEASE DO NOT USE. I don't want to formalize this just yet. Because reasons.
 	@(link_name="ImGui_GetCurrentWindowRead")                       GetCurrentWindowRead                       :: proc() -> ^Window                                                                                     ---
 	@(link_name="ImGui_GetCurrentWindow")                           GetCurrentWindow                           :: proc() -> ^Window                                                                                     ---
 	@(link_name="ImGui_FindWindowByID")                             FindWindowByID                             :: proc(id: ID) -> ^Window                                                                               ---
@@ -2661,6 +2845,8 @@ foreign lib {
 	@(link_name="ImGui_WindowRectRelToAbs")                         WindowRectRelToAbs                         :: proc(window: ^Window, r: Rect) -> Rect                                                                ---
 	@(link_name="ImGui_WindowPosAbsToRel")                          WindowPosAbsToRel                          :: proc(window: ^Window, p: Vec2) -> Vec2                                                                ---
 	@(link_name="ImGui_WindowPosRelToAbs")                          WindowPosRelToAbs                          :: proc(window: ^Window, p: Vec2) -> Vec2                                                                ---
+	@(link_name="ImGui_SetNextWindowFlags")                         SetNextWindowFlags                         :: proc(flags: WindowFlags, enabled: bool)                                                               ---
+	@(link_name="ImGui_SetNextWindowChildFlags")                    SetNextWindowChildFlags                    :: proc(flags: ChildFlags, enabled: bool)                                                                ---
 	// Windows: Display Order and Focus Order
 	@(link_name="ImGui_FocusWindow")                                 FocusWindow                                 :: proc(window: ^Window, flags: FocusRequestFlags = {})                                                           ---
 	@(link_name="ImGui_FocusTopMostWindowUnderOne")                  FocusTopMostWindowUnderOne                  :: proc(under_this_window: ^Window, ignore_window: ^Window, filter_viewport: ^Viewport, flags: FocusRequestFlags) ---
@@ -2679,8 +2865,8 @@ foreign lib {
 	@(link_name="ImGui_UnregisterFontAtlas")                 UnregisterFontAtlas                 :: proc(atlas: ^FontAtlas)                                                         ---
 	@(link_name="ImGui_SetCurrentFont")                      SetCurrentFont                      :: proc(font: ^Font, font_size_before_scaling: f32, font_size_after_scaling: f32)  ---
 	@(link_name="ImGui_UpdateCurrentFontSize")               UpdateCurrentFontSize               :: proc(restore_font_size_after_scaling: f32)                                      ---
-	@(link_name="ImGui_SetFontRasterizerDensity")            SetFontRasterizerDensity            :: proc(rasterizer_density: f32)                                                   ---
-	@(link_name="ImGui_GetFontRasterizerDensity")            GetFontRasterizerDensity            :: proc() -> f32                                                                   ---
+	@(link_name="ImGui_SetPixelDensity")                     SetPixelDensity                     :: proc(pixel_density: f32)                                                        --- // was SetFontRasterizerDensity()
+	@(link_name="ImGui_GetPixelDensity")                     GetPixelDensity                     :: proc() -> f32                                                                   ---
 	@(link_name="ImGui_GetRoundedFontSize")                  GetRoundedFontSize                  :: proc(size: f32) -> f32                                                          ---
 	@(link_name="ImGui_GetDefaultFont")                      GetDefaultFont                      :: proc() -> ^Font                                                                 ---
 	@(link_name="ImGui_PushPasswordFont")                    PushPasswordFont                    :: proc()                                                                          ---
@@ -2716,6 +2902,7 @@ foreign lib {
 	@(link_name="ImGui_MarkIniSettingsDirty")               MarkIniSettingsDirty               :: proc()                                       ---
 	@(link_name="ImGui_MarkIniSettingsDirtyImGuiWindowPtr") MarkIniSettingsDirtyImGuiWindowPtr :: proc(window: ^Window)                        ---
 	@(link_name="ImGui_ClearIniSettings")                   ClearIniSettings                   :: proc()                                       ---
+	@(link_name="ImGui_CleanupIniSettings")                 CleanupIniSettings                 :: proc(args: ^SettingsCleanupArgs)             --- // [BETA] Expected to turn into a public API. Please report if you are using this!
 	@(link_name="ImGui_AddSettingsHandler")                 AddSettingsHandler                 :: proc(handler: ^SettingsHandler)              ---
 	@(link_name="ImGui_RemoveSettingsHandler")              RemoveSettingsHandler              :: proc(type_name: cstring)                     ---
 	@(link_name="ImGui_FindSettingsHandler")                FindSettingsHandler                :: proc(type_name: cstring) -> ^SettingsHandler ---
@@ -2780,7 +2967,7 @@ foreign lib {
 	// Popups, Modals
 	@(link_name="ImGui_BeginPopupEx")                   BeginPopupEx                   :: proc(id: ID, extra_window_flags: WindowFlags) -> bool                                                              ---
 	@(link_name="ImGui_BeginPopupMenuEx")               BeginPopupMenuEx               :: proc(id: ID, label: cstring, extra_window_flags: WindowFlags) -> bool                                              ---
-	@(link_name="ImGui_OpenPopupEx")                    OpenPopupEx                    :: proc(id: ID, popup_flags: PopupFlags)                                                                              ---
+	@(link_name="ImGui_OpenPopupEx")                    OpenPopupEx                    :: proc(id: ID, popup_flags: PopupFlags) -> bool                                                                      ---
 	@(link_name="ImGui_ClosePopupToLevel")              ClosePopupToLevel              :: proc(remaining: i32, restore_focus_to_window_under_popup: bool)                                                    ---
 	@(link_name="ImGui_ClosePopupsOverWindow")          ClosePopupsOverWindow          :: proc(ref_window: ^Window, restore_focus_to_window_under_popup: bool)                                               ---
 	@(link_name="ImGui_ClosePopupsExceptModals")        ClosePopupsExceptModals        :: proc()                                                                                                             ---
@@ -2803,7 +2990,7 @@ foreign lib {
 	@(link_name="ImGui_MenuItemWithIcon")     MenuItemWithIcon     :: proc(label: cstring, icon: cstring, shortcut: cstring = nil, selected: bool = false, enabled: bool = true) -> bool ---
 	// Combos
 	@(link_name="ImGui_BeginComboPopup")   BeginComboPopup   :: proc(popup_id: ID, bb: Rect, flags: ComboFlags) -> bool ---
-	@(link_name="ImGui_BeginComboPreview") BeginComboPreview :: proc() -> bool                                          ---
+	@(link_name="ImGui_BeginComboPreview") BeginComboPreview :: proc() -> bool                                          --- // Submit preview contents a combo. Call this after EndCombo() to display contents that's more than just a text label.
 	@(link_name="ImGui_EndComboPreview")   EndComboPreview   :: proc()                                                  ---
 	// Keyboard/Gamepad Navigation
 	@(link_name="ImGui_NavInitWindow")                           NavInitWindow                           :: proc(window: ^Window, force_reinit: bool)                                               ---
@@ -2967,13 +3154,14 @@ foreign lib {
 	@(link_name="ImGui_IsInNavFocusRoute")    IsInNavFocusRoute    :: proc(focus_scope_id: ID) -> bool ---
 	@(link_name="ImGui_GetCurrentFocusScope") GetCurrentFocusScope :: proc() -> ID                     --- // Focus scope we are outputting into, set by PushFocusScope()
 	// Drag and Drop
-	@(link_name="ImGui_IsDragDropActive")                IsDragDropActive                :: proc() -> bool                                       ---
-	@(link_name="ImGui_BeginDragDropTargetCustom")       BeginDragDropTargetCustom       :: proc(bb: Rect, id: ID) -> bool                       ---
-	@(link_name="ImGui_BeginDragDropTargetViewport")     BeginDragDropTargetViewport     :: proc(viewport: ^Viewport, p_bb: ^Rect = nil) -> bool ---
-	@(link_name="ImGui_ClearDragDrop")                   ClearDragDrop                   :: proc()                                               ---
-	@(link_name="ImGui_IsDragDropPayloadBeingAccepted")  IsDragDropPayloadBeingAccepted  :: proc() -> bool                                       ---
-	@(link_name="ImGui_RenderDragDropTargetRectForItem") RenderDragDropTargetRectForItem :: proc(bb: Rect)                                       ---
-	@(link_name="ImGui_RenderDragDropTargetRectEx")      RenderDragDropTargetRectEx      :: proc(draw_list: ^DrawList, bb: Rect, rounding: f32)  ---
+	@(link_name="ImGui_IsDragDropActive")                    IsDragDropActive                    :: proc() -> bool                                       ---
+	@(link_name="ImGui_BeginDragDropTargetCustom")           BeginDragDropTargetCustom           :: proc(bb: Rect, id: ID) -> bool                       ---
+	@(link_name="ImGui_BeginDragDropTargetViewport")         BeginDragDropTargetViewport         :: proc(viewport: ^Viewport, p_bb: ^Rect = nil) -> bool ---
+	@(link_name="ImGui_ClearDragDrop")                       ClearDragDrop                       :: proc()                                               ---
+	@(link_name="ImGui_IsDragDropPayloadBeingAccepted")      IsDragDropPayloadBeingAccepted      :: proc() -> bool                                       ---
+	@(link_name="ImGui_RenderDragDropTargetRectForItem")     RenderDragDropTargetRectForItem     :: proc(bb: Rect)                                       ---
+	@(link_name="ImGui_RenderDragDropTargetRectForViewport") RenderDragDropTargetRectForViewport :: proc(viewport_id: ID, bb: Rect)                      ---
+	@(link_name="ImGui_RenderDragDropTargetRectEx")          RenderDragDropTargetRectEx          :: proc(draw_list: ^DrawList, bb: Rect, rounding: f32)  ---
 	// Typing-Select API
 	// (provide Windows Explorer style "select items by typing partial name" + "cycle through items by typing same letter" feature)
 	// (this is currently not documented nor used by main library, but should work. See "widgets_typingselect" in imgui_test_suite for usage code. Please let us know if you use this!)
@@ -2986,81 +3174,11 @@ foreign lib {
 	@(link_name="ImGui_EndBoxSelect")   EndBoxSelect   :: proc(scope_rect: Rect, ms_flags: MultiSelectFlags)                                             ---
 	// Multi-Select API
 	@(link_name="ImGui_MultiSelectItemHeader")  MultiSelectItemHeader  :: proc(id: ID, p_selected: ^bool, p_button_flags: ^ButtonFlags)                                                               ---
-	@(link_name="ImGui_MultiSelectItemFooter")  MultiSelectItemFooter  :: proc(id: ID, p_selected: ^bool, p_pressed: ^bool)                                                                           ---
+	@(link_name="ImGui_MultiSelectItemFooter")  MultiSelectItemFooter  :: proc(id: ID, p_selected: ^bool, p_pressed: ^bool, extra_flags: MultiSelectFlags = {})                                       ---
 	@(link_name="ImGui_MultiSelectAddSetAll")   MultiSelectAddSetAll   :: proc(ms: ^MultiSelectTempData, selected: bool)                                                                              ---
 	@(link_name="ImGui_MultiSelectAddSetRange") MultiSelectAddSetRange :: proc(ms: ^MultiSelectTempData, selected: bool, range_dir: i32, first_item: SelectionUserData, last_item: SelectionUserData) ---
 	@(link_name="ImGui_GetBoxSelectState")      GetBoxSelectState      :: proc(id: ID) -> ^BoxSelectState                                                                                             ---
 	@(link_name="ImGui_GetMultiSelectState")    GetMultiSelectState    :: proc(id: ID) -> ^MultiSelectState                                                                                           ---
-	// Internal Columns API (this is not exposed because we will encourage transitioning to the Tables API)
-	@(link_name="ImGui_SetWindowClipRectBeforeSetChannel") SetWindowClipRectBeforeSetChannel :: proc(window: ^Window, clip_rect: Rect)                        ---
-	@(link_name="ImGui_BeginColumns")                      BeginColumns                      :: proc(str_id: cstring, count: i32, flags: OldColumnFlags = {}) --- // setup number of columns. use an identifier to distinguish multiple column sets. close with EndColumns().
-	@(link_name="ImGui_EndColumns")                        EndColumns                        :: proc()                                                        --- // close columns
-	@(link_name="ImGui_PushColumnClipRect")                PushColumnClipRect                :: proc(column_index: i32)                                       ---
-	@(link_name="ImGui_PushColumnsBackground")             PushColumnsBackground             :: proc()                                                        ---
-	@(link_name="ImGui_PopColumnsBackground")              PopColumnsBackground              :: proc()                                                        ---
-	@(link_name="ImGui_GetColumnsID")                      GetColumnsID                      :: proc(str_id: cstring, count: i32) -> ID                       ---
-	@(link_name="ImGui_FindOrCreateColumns")               FindOrCreateColumns               :: proc(window: ^Window, id: ID) -> ^OldColumns                  ---
-	@(link_name="ImGui_GetColumnOffsetFromNorm")           GetColumnOffsetFromNorm           :: proc(columns: ^OldColumns, offset_norm: f32) -> f32           ---
-	@(link_name="ImGui_GetColumnNormFromOffset")           GetColumnNormFromOffset           :: proc(columns: ^OldColumns, offset: f32) -> f32                ---
-	// Tables: Candidates for public API
-	@(link_name="ImGui_TableOpenContextMenu")              TableOpenContextMenu              :: proc(column_n: i32 = -1)                                                                    ---
-	@(link_name="ImGui_TableSetColumnWidth")               TableSetColumnWidth               :: proc(column_n: i32, width: f32)                                                             ---
-	@(link_name="ImGui_TableSetColumnSortDirection")       TableSetColumnSortDirection       :: proc(column_n: i32, sort_direction: SortDirection, append_to_sort_specs: bool)              ---
-	@(link_name="ImGui_TableGetHoveredRow")                TableGetHoveredRow                :: proc() -> i32                                                                               --- // Retrieve *PREVIOUS FRAME* hovered row. This difference with TableGetHoveredColumn() is the reason why this is not public yet.
-	@(link_name="ImGui_TableGetHeaderRowHeight")           TableGetHeaderRowHeight           :: proc() -> f32                                                                               ---
-	@(link_name="ImGui_TableGetHeaderAngledMaxLabelWidth") TableGetHeaderAngledMaxLabelWidth :: proc() -> f32                                                                               ---
-	@(link_name="ImGui_TablePushBackgroundChannel")        TablePushBackgroundChannel        :: proc()                                                                                      ---
-	@(link_name="ImGui_TablePopBackgroundChannel")         TablePopBackgroundChannel         :: proc()                                                                                      ---
-	@(link_name="ImGui_TablePushColumnChannel")            TablePushColumnChannel            :: proc(column_n: i32)                                                                         ---
-	@(link_name="ImGui_TablePopColumnChannel")             TablePopColumnChannel             :: proc()                                                                                      ---
-	@(link_name="ImGui_TableAngledHeadersRowEx")           TableAngledHeadersRowEx           :: proc(row_id: ID, angle: f32, max_label_width: f32, data: ^TableHeaderData, data_count: i32) ---
-	// Tables: Internals
-	@(link_name="ImGui_GetCurrentTable")                                     GetCurrentTable                                     :: proc() -> ^Table                                                                                                                   ---
-	@(link_name="ImGui_TableFindByID")                                       TableFindByID                                       :: proc(id: ID) -> ^Table                                                                                                             ---
-	@(link_name="ImGui_BeginTableWithID")                                    BeginTableWithID                                    :: proc(name: cstring, id: ID, columns_count: i32, flags: TableFlags = {}, outer_size: Vec2 = {0, 0}, inner_width: f32 = 0.0) -> bool ---
-	@(link_name="ImGui_TableBeginInitMemory")                                TableBeginInitMemory                                :: proc(table: ^Table, columns_count: i32)                                                                                            ---
-	@(link_name="ImGui_TableBeginApplyRequests")                             TableBeginApplyRequests                             :: proc(table: ^Table)                                                                                                                ---
-	@(link_name="ImGui_TableSetupDrawChannels")                              TableSetupDrawChannels                              :: proc(table: ^Table)                                                                                                                ---
-	@(link_name="ImGui_TableUpdateLayout")                                   TableUpdateLayout                                   :: proc(table: ^Table)                                                                                                                ---
-	@(link_name="ImGui_TableUpdateBorders")                                  TableUpdateBorders                                  :: proc(table: ^Table)                                                                                                                ---
-	@(link_name="ImGui_TableUpdateColumnsWeightFromWidth")                   TableUpdateColumnsWeightFromWidth                   :: proc(table: ^Table)                                                                                                                ---
-	@(link_name="ImGui_TableApplyExternalUnclipRect")                        TableApplyExternalUnclipRect                        :: proc(table: ^Table, rect: ^Rect)                                                                                                   ---
-	@(link_name="ImGui_TableDrawBorders")                                    TableDrawBorders                                    :: proc(table: ^Table)                                                                                                                ---
-	@(link_name="ImGui_TableDrawDefaultContextMenu")                         TableDrawDefaultContextMenu                         :: proc(table: ^Table, flags_for_section_to_display: TableFlags)                                                                      ---
-	@(link_name="ImGui_TableBeginContextMenuPopup")                          TableBeginContextMenuPopup                          :: proc(table: ^Table) -> bool                                                                                                        ---
-	@(link_name="ImGui_TableMergeDrawChannels")                              TableMergeDrawChannels                              :: proc(table: ^Table)                                                                                                                ---
-	@(link_name="ImGui_TableGetInstanceData")                                TableGetInstanceData                                :: proc(table: ^Table, instance_no: i32) -> ^TableInstanceData                                                                        ---
-	@(link_name="ImGui_TableGetInstanceID")                                  TableGetInstanceID                                  :: proc(table: ^Table, instance_no: i32) -> ID                                                                                        ---
-	@(link_name="ImGui_TableFixDisplayOrder")                                TableFixDisplayOrder                                :: proc(table: ^Table)                                                                                                                ---
-	@(link_name="ImGui_TableSortSpecsSanitize")                              TableSortSpecsSanitize                              :: proc(table: ^Table)                                                                                                                ---
-	@(link_name="ImGui_TableSortSpecsBuild")                                 TableSortSpecsBuild                                 :: proc(table: ^Table)                                                                                                                ---
-	@(link_name="ImGui_TableGetColumnNextSortDirection")                     TableGetColumnNextSortDirection                     :: proc(column: ^TableColumn) -> SortDirection                                                                                        ---
-	@(link_name="ImGui_TableFixColumnSortDirection")                         TableFixColumnSortDirection                         :: proc(table: ^Table, column: ^TableColumn)                                                                                          ---
-	@(link_name="ImGui_TableGetColumnWidthAuto")                             TableGetColumnWidthAuto                             :: proc(table: ^Table, column: ^TableColumn) -> f32                                                                                   ---
-	@(link_name="ImGui_TableBeginRow")                                       TableBeginRow                                       :: proc(table: ^Table)                                                                                                                ---
-	@(link_name="ImGui_TableEndRow")                                         TableEndRow                                         :: proc(table: ^Table)                                                                                                                ---
-	@(link_name="ImGui_TableBeginCell")                                      TableBeginCell                                      :: proc(table: ^Table, column_n: i32)                                                                                                 ---
-	@(link_name="ImGui_TableEndCell")                                        TableEndCell                                        :: proc(table: ^Table)                                                                                                                ---
-	@(link_name="ImGui_TableGetCellBgRect")                                  TableGetCellBgRect                                  :: proc(table: ^Table, column_n: i32) -> Rect                                                                                         ---
-	@(link_name="ImGui_TableGetColumnNameImGuiTablePtr")                     TableGetColumnNameImGuiTablePtr                     :: proc(table: ^Table, column_n: i32) -> cstring                                                                                      ---
-	@(link_name="ImGui_TableGetColumnResizeID")                              TableGetColumnResizeID                              :: proc(table: ^Table, column_n: i32, instance_no: i32 = 0) -> ID                                                                     ---
-	@(link_name="ImGui_TableCalcMaxColumnWidth")                             TableCalcMaxColumnWidth                             :: proc(table: ^Table, column_n: i32) -> f32                                                                                          ---
-	@(link_name="ImGui_TableSetColumnWidthAutoSingle")                       TableSetColumnWidthAutoSingle                       :: proc(table: ^Table, column_n: i32)                                                                                                 ---
-	@(link_name="ImGui_TableSetColumnWidthAutoAll")                          TableSetColumnWidthAutoAll                          :: proc(table: ^Table)                                                                                                                ---
-	@(link_name="ImGui_TableSetColumnDisplayOrder")                          TableSetColumnDisplayOrder                          :: proc(table: ^Table, column_n: i32, dst_order: i32)                                                                                 ---
-	@(link_name="ImGui_TableQueueSetColumnDisplayOrder")                     TableQueueSetColumnDisplayOrder                     :: proc(table: ^Table, column_n: i32, dst_order: i32)                                                                                 ---
-	@(link_name="ImGui_TableRemove")                                         TableRemove                                         :: proc(table: ^Table)                                                                                                                ---
-	@(link_name="ImGui_TableGcCompactTransientBuffers")                      TableGcCompactTransientBuffers                      :: proc(table: ^Table)                                                                                                                ---
-	@(link_name="ImGui_TableGcCompactTransientBuffersImGuiTableTempDataPtr") TableGcCompactTransientBuffersImGuiTableTempDataPtr :: proc(table: ^TableTempData)                                                                                                        ---
-	@(link_name="ImGui_TableGcCompactSettings")                              TableGcCompactSettings                              :: proc()                                                                                                                             ---
-	// Tables: Settings
-	@(link_name="ImGui_TableLoadSettings")               TableLoadSettings               :: proc(table: ^Table)                                ---
-	@(link_name="ImGui_TableSaveSettings")               TableSaveSettings               :: proc(table: ^Table)                                ---
-	@(link_name="ImGui_TableResetSettings")              TableResetSettings              :: proc(table: ^Table)                                ---
-	@(link_name="ImGui_TableGetBoundSettings")           TableGetBoundSettings           :: proc(table: ^Table) -> ^TableSettings              ---
-	@(link_name="ImGui_TableSettingsAddSettingsHandler") TableSettingsAddSettingsHandler :: proc()                                             ---
-	@(link_name="ImGui_TableSettingsCreate")             TableSettingsCreate             :: proc(id: ID, columns_count: i32) -> ^TableSettings ---
-	@(link_name="ImGui_TableSettingsFindByID")           TableSettingsFindByID           :: proc(id: ID) -> ^TableSettings                     ---
 	// Tab Bars
 	@(link_name="ImGui_GetCurrentTabBar")                                 GetCurrentTabBar                                 :: proc() -> ^TabBar                                                                                                                                                                                           ---
 	@(link_name="ImGui_TabBarFindByID")                                   TabBarFindByID                                   :: proc(id: ID) -> ^TabBar                                                                                                                                                                                     ---
@@ -3072,6 +3190,7 @@ foreign lib {
 	@(link_name="ImGui_TabBarGetCurrentTab")                              TabBarGetCurrentTab                              :: proc(tab_bar: ^TabBar) -> ^TabItem                                                                                                                                                                          ---
 	@(link_name="ImGui_TabBarGetTabOrder")                                TabBarGetTabOrder                                :: proc(tab_bar: ^TabBar, tab: ^TabItem) -> i32                                                                                                                                                                ---
 	@(link_name="ImGui_TabBarGetTabName")                                 TabBarGetTabName                                 :: proc(tab_bar: ^TabBar, tab: ^TabItem) -> cstring                                                                                                                                                            ---
+	@(link_name="ImGui_TabBarGetTabPos")                                  TabBarGetTabPos                                  :: proc(tab_bar: ^TabBar, tab: ^TabItem) -> Vec2                                                                                                                                                               ---
 	@(link_name="ImGui_TabBarAddTab")                                     TabBarAddTab                                     :: proc(tab_bar: ^TabBar, tab_flags: TabItemFlags, window: ^Window)                                                                                                                                            ---
 	@(link_name="ImGui_TabBarRemoveTab")                                  TabBarRemoveTab                                  :: proc(tab_bar: ^TabBar, tab_id: ID)                                                                                                                                                                          ---
 	@(link_name="ImGui_TabBarCloseTab")                                   TabBarCloseTab                                   :: proc(tab_bar: ^TabBar, tab: ^TabItem)                                                                                                                                                                       ---
@@ -3097,8 +3216,8 @@ foreign lib {
 	@(link_name="ImGui_RenderFrame")                          RenderFrame                          :: proc(p_min: Vec2, p_max: Vec2, fill_col: u32, borders: bool = true, rounding: f32 = 0.0)                                                                            ---
 	@(link_name="ImGui_RenderFrameBorder")                    RenderFrameBorder                    :: proc(p_min: Vec2, p_max: Vec2, rounding: f32 = 0.0)                                                                                                                 ---
 	@(link_name="ImGui_RenderColorComponentMarker")           RenderColorComponentMarker           :: proc(bb: Rect, col: u32, rounding: f32)                                                                                                                             ---
-	@(link_name="ImGui_RenderColorRectWithAlphaCheckerboard") RenderColorRectWithAlphaCheckerboard :: proc(draw_list: ^DrawList, p_min: Vec2, p_max: Vec2, fill_col: u32, grid_step: f32, grid_off: Vec2, rounding: f32 = 0.0, flags: DrawFlags = {})                     ---
-	@(link_name="ImGui_RenderNavCursor")                      RenderNavCursor                      :: proc(bb: Rect, id: ID, flags: NavRenderCursorFlags)                                                                                                                 --- // Navigation highlight
+	@(link_name="ImGui_RenderColorRectWithAlphaCheckerboard") RenderColorRectWithAlphaCheckerboard :: proc(draw_list: ^DrawList, p_min: Vec2, p_max: Vec2, col: u32, alpha: f32, grid_step: f32, grid_off: Vec2, rounding: f32 = 0.0, flags: DrawFlags = {})              ---
+	@(link_name="ImGui_RenderNavCursor")                      RenderNavCursor                      :: proc(bb: Rect, id: ID, flags: NavRenderCursorFlags, rounding: f32 = -1.0)                                                                                           --- // Navigation highlight
 	@(link_name="ImGui_FindRenderedTextEnd")                  FindRenderedTextEnd                  :: proc(text: cstring, text_end: cstring = nil) -> cstring                                                                                                             --- // Find the optional ## from which we stop displaying text.
 	@(link_name="ImGui_RenderMouseCursor")                    RenderMouseCursor                    :: proc(pos: Vec2, scale: f32, mouse_cursor: MouseCursor, col_fill: u32, col_border: u32, col_shadow: u32)                                                             ---
 	// Render helpers (those functions don't access any ImGui state!)
@@ -3111,8 +3230,9 @@ foreign lib {
 	@(link_name="ImGui_RenderRectFilledWithHole")       RenderRectFilledWithHole       :: proc(draw_list: ^DrawList, outer: Rect, inner: Rect, col: u32, rounding: f32)               ---
 	@(link_name="ImGui_CalcRoundingFlagsForRectInRect") CalcRoundingFlagsForRectInRect :: proc(r_in: Rect, r_outer: Rect, threshold: f32) -> DrawFlags                                ---
 	// Widgets: Text
-	@(link_name="ImGui_TextEx")      TextEx      :: proc(text: cstring, text_end: cstring = nil, flags: TextFlags = {})  ---
-	@(link_name="ImGui_TextAligned") TextAligned :: proc(align_x: f32, size_x: f32, fmt: cstring, #c_vararg args: ..any) --- // FIXME-WIP: Works but API is likely to be reworked. This is designed for 1 item on the line. (#7024)
+	@(link_name="ImGui_TextEx")                 TextEx                 :: proc(text: cstring, text_end: cstring = nil, flags: TextFlags = {}) ---
+	@(link_name="ImGui_TextAligned")            TextAligned            :: proc(align_x: f32, width: f32, fmt: cstring, #c_vararg args: ..any) --- // FIXME-WIP: Works but API is likely to be reworked.
+	@(link_name="ImGui_TextAlignedUnformatted") TextAlignedUnformatted :: proc(align_x: f32, width: f32, text: cstring)                       --- // FIXME-WIP: Works but API is likely to be reworked.
 	// Widgets
 	@(link_name="ImGui_ButtonWithFlags")       ButtonWithFlags       :: proc(label: cstring, size_arg: Vec2 = {0, 0}, flags: ButtonFlags = {}) -> bool                                                           ---
 	@(link_name="ImGui_ArrowButtonEx")         ArrowButtonEx         :: proc(str_id: cstring, dir: Dir, size_arg: Vec2, flags: ButtonFlags = {}) -> bool                                                         ---
@@ -3212,7 +3332,7 @@ foreign lib {
 	@(link_name="ImGui_DebugNodeStorage")                       DebugNodeStorage                             :: proc(storage: ^Storage, label: cstring)                                                                                                                   ---
 	@(link_name="ImGui_DebugNodeTabBar")                        DebugNodeTabBar                              :: proc(tab_bar: ^TabBar, label: cstring)                                                                                                                    ---
 	@(link_name="ImGui_DebugNodeTable")                         DebugNodeTable                               :: proc(table: ^Table)                                                                                                                                       ---
-	@(link_name="ImGui_DebugNodeTableSettings")                 DebugNodeTableSettings                       :: proc(settings: ^TableSettings)                                                                                                                            ---
+	@(link_name="ImGui_DebugNodeTableSettings")                 DebugNodeTableSettings                       :: proc(settings: ^TableSettings, table: ^Table)                                                                                                             ---
 	@(link_name="ImGui_DebugNodeInputTextState")                DebugNodeInputTextState                      :: proc(state: ^InputTextState)                                                                                                                              ---
 	@(link_name="ImGui_DebugNodeTypingSelectState")             DebugNodeTypingSelectState                   :: proc(state: ^TypingSelectState)                                                                                                                           ---
 	@(link_name="ImGui_DebugNodeMultiSelectState")              DebugNodeMultiSelectState                    :: proc(state: ^MultiSelectState)                                                                                                                            ---
@@ -3224,7 +3344,6 @@ foreign lib {
 	@(link_name="ImGui_DebugNodePlatformMonitor")               DebugNodePlatformMonitor                     :: proc(monitor: ^PlatformMonitor, label: cstring, idx: i32)                                                                                                 ---
 	@(link_name="ImGui_DebugRenderKeyboardPreview")             DebugRenderKeyboardPreview                   :: proc(draw_list: ^DrawList)                                                                                                                                ---
 	@(link_name="ImGui_DebugRenderViewportThumbnail")           DebugRenderViewportThumbnail                 :: proc(draw_list: ^DrawList, viewport: ^ViewportP, bb: Rect)                                                                                                ---
-	@(link_name="cImFontAtlasGetFontLoaderForStbTruetype")      cImFontAtlasGetFontLoaderForStbTruetype      :: proc() -> ^FontLoader                                                                                                                                     ---
 	@(link_name="cImFontAtlasRectId_GetIndex")                  cImFontAtlasRectId_GetIndex                  :: proc(id: FontAtlasRectId) -> i32                                                                                                                          ---
 	@(link_name="cImFontAtlasRectId_GetGeneration")             cImFontAtlasRectId_GetGeneration             :: proc(id: FontAtlasRectId) -> u32                                                                                                                          ---
 	@(link_name="cImFontAtlasRectId_Make")                      cImFontAtlasRectId_Make                      :: proc(index_idx: i32, gen_idx: i32) -> FontAtlasRectId                                                                                                     ---
@@ -3278,6 +3397,7 @@ foreign lib {
 	@(link_name="cImFontAtlasTextureBlockFill")                 cImFontAtlasTextureBlockFill                 :: proc(dst_tex: ^TextureData, dst_x: i32, dst_y: i32, w: i32, h: i32, col: u32)                                                                             ---
 	@(link_name="cImFontAtlasTextureBlockCopy")                 cImFontAtlasTextureBlockCopy                 :: proc(src_tex: ^TextureData, src_x: i32, src_y: i32, dst_tex: ^TextureData, dst_x: i32, dst_y: i32, w: i32, h: i32)                                        ---
 	@(link_name="cImFontAtlasTextureBlockQueueUpload")          cImFontAtlasTextureBlockQueueUpload          :: proc(atlas: ^FontAtlas, tex: ^TextureData, x: i32, y: i32, w: i32, h: i32)                                                                                ---
+	@(link_name="cImTextureDataUpdateNewFrame")                 cImTextureDataUpdateNewFrame                 :: proc(tex: ^TextureData) -> bool                                                                                                                           ---
 	@(link_name="cImTextureDataQueueUpload")                    cImTextureDataQueueUpload                    :: proc(tex: ^TextureData, x: i32, y: i32, w: i32, h: i32)                                                                                                   ---
 	@(link_name="cImTextureDataGetFormatBytesPerPixel")         cImTextureDataGetFormatBytesPerPixel         :: proc(format: TextureFormat) -> i32                                                                                                                        ---
 	@(link_name="cImTextureDataGetStatusName")                  cImTextureDataGetStatusName                  :: proc(status: TextureStatus) -> cstring                                                                                                                    ---
