@@ -22,8 +22,11 @@ imgui_version = "v1.93.0-docking"
 # Note - tested with Odin version `dev-2026-10`
 
 # @CONFIGURE: Elements must be keys into below table
-# YAGER: the editor renders through opengl3; null drives headless tests.
-wanted_backends = ["opengl3", "null"]
+# YAGER: the editor renders through opengl3 or vulkan, chosen at startup; null
+# drives headless tests. vulkan compiles with VK_NO_PROTOTYPES, so the library
+# links no Vulkan loader: the host hands it functions through
+# ImGui_ImplVulkan_LoadFunctions.
+wanted_backends = ["opengl3", "vulkan", "null"]
 # Supported means that an impl bindings file exists, and that it has been tested.
 # Some backends (like dx12, win32) have bindings but not been tested.
 backends = {
